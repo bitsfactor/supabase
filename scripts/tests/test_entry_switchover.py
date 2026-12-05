@@ -1,6 +1,7 @@
 """库入口演练:真实 HAProxy 2.8 跑本仓入口模板 + 假成员。
 写口:循环切主 20 次,没有一条连接落到非主成员。
-读口:三台入口各自首选本机成员;本机落后超阈值或停掉、主库停 60 秒、主库数据库进程挂了而选主组件仍持有主身份、循环切主 20 次、三台从库同时落后。
+读口:三台入口各自首选本机成员;本机落后超阈值或停掉、主库停 60 秒、主库数据库进程挂了而选主组件仍持有主身份(检查的头一步连库端口判它不合格)、
+循环切主 20 次、三台从库同时落后。
 入口配置由 confd 同款 Go 模板引擎渲染真实模板(entry_template_render.go)。
 
 需要本机 docker(haproxy:2.8-alpine、python:3.13-alpine)与 go,写口约两分半钟、读口约五分钟,默认跳过;运行:
@@ -132,7 +133,9 @@ class EntryReadTests(unittest.TestCase):
                 configuration = entry_configuration(local=name, write_port=5000 + 10 * index, read_port=5001 + 10 * index,
                                                     stats_port=9991 + index, state_path=state)
                 rendered = startup_state().render_state(configuration)
-                self.assertEqual(rendered.count(' pg_read '), len(MEMBERS))  # 读口的备用成员同样先判 DOWN 再由检查放行
+                # 读口每个成员(含备用成员)的检查后端同样先判 DOWN 再由检查放行
+                self.assertEqual(sorted(row.split()[1] for row in rendered.splitlines() if row.startswith('1 read_check_')),
+                                 [f'read_check_{member}' for member, _, _ in MEMBERS])
                 (Path(directory) / f'entry-{name}.cfg').write_text(configuration)
                 (Path(directory) / f'entry-{name}.state').write_text(rendered)
                 docker('cp', str(Path(directory) / f'entry-{name}.cfg'), f'{READ_ENTRY_CONTAINER}:/tmp/entry-{name}.cfg')
@@ -154,7 +157,7 @@ class EntryReadTests(unittest.TestCase):
             with self.subTest(baseline=name):
                 self.assertGreater(row['attempts'], 0)
                 self.assertEqual((row['failures'], list(row['landed'])), (0, [row['local']]))
-        for scenario in ('local_lagging', 'local_stopped'):
+        for scenario in ('local_lagging', 'local_stopped', 'primary_process_dead'):
             row = result[scenario]
             local = row['degraded']['local']
             with self.subTest(scenario=scenario):
@@ -176,16 +179,11 @@ class EntryReadTests(unittest.TestCase):
                 else:
                     self.assertEqual(row['failures'], 0)
                     self.assertEqual(list(row['landed']), [row['local']])
-        # 主库数据库进程挂了而选主组件仍持有主身份:检查照答可用,入口不判它下线。主库那台的读口不退到别的成员(读失败,
-        # 这段时间这台的写同样失败);其余机器的读口照常。失败条数与时长由上面的打印如实给出。
-        for name, row in result['primary_process_dead'].items():
+        # 主库数据库进程挂了而选主组件仍持有主身份:主库那台的读口按上面「本机不合格」的同一组判据退走;其余机器的读口照常。
+        for name, row in result['primary_process_dead']['others'].items():
             with self.subTest(primary_process_dead=name):
                 self.assertGreater(row['attempts'], 0)
-                if row['primary_machine']:
-                    self.assertTrue(row['primary_check_state_midway'].startswith('UP'), row)
-                    self.assertLessEqual(set(row['landed']), {row['local']})
-                else:
-                    self.assertEqual((row['failures'], list(row['landed'])), (0, [row['local']]))
+                self.assertEqual((row['failures'], list(row['landed'])), (0, [row['local']]))
         for number, row in enumerate(result['switchovers'], 1):
             for entry in ('e1', 'e2', 'e3'):
                 with self.subTest(cycle=number, entry=entry):

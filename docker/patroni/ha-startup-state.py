@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""HAProxy 2.8 原生状态文件：启动/重载时写口、读口的每个受检后端(含读口的备用成员)先 DOWN，实际健康检查通过才接流。"""
+"""HAProxy 2.8 原生状态文件：启动/重载时写口的每个受检成员、读口每个成员的检查后端先 DOWN，实际健康检查通过才接流。"""
 import ipaddress
 import os
 from pathlib import Path
@@ -20,8 +20,9 @@ def render_state(configuration):
         if fields[0] in ('listen', 'backend', 'frontend', 'defaults', 'global'):
             backend = fields[1] if fields[0] in ('listen', 'backend') else None
             server_index = 0
-        # 迁移期的旧主库备用后端不做检查,保持原策略;其余后端(含读口的备用成员)都必须受检。
-        if backend is None or fields[0] != 'server' or ('backup' in fields and 'check' not in fields):
+        # 迁移期的旧主库备用后端不做检查,保持原策略;读口成员的状态跟随它的检查后端(track),由检查后端那一行管。
+        # 其余后端都必须受检。
+        if backend is None or fields[0] != 'server' or ('backup' in fields and 'check' not in fields) or 'track' in fields:
             continue
         server_index += 1
         host, separator, port = fields[2].rpartition(':')

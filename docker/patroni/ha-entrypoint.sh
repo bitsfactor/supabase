@@ -11,7 +11,7 @@ done
 export ENTRY_PORT ENTRY_BACKUP ENTRY_READ_PORT ENTRY_LOCAL_MEMBER ENTRY_READ_LAG_BYTES
 # 起步配置:模板去掉成员段(confd 第一次渲染成功前入口没有后端,连接会被拒绝而不是乱转)
 sed -e '/# BEGIN-SERVERS/,/# END-SERVERS/d' -e "s/{{getenv \"ENTRY_PORT\"}}/$ENTRY_PORT/" \
-    -e "s/{{getenv \"ENTRY_READ_PORT\"}}/$ENTRY_READ_PORT/" -e "s/{{getenv \"ENTRY_READ_LAG_BYTES\"}}/$ENTRY_READ_LAG_BYTES/" \
+    -e "s/{{getenv \"ENTRY_READ_PORT\"}}/$ENTRY_READ_PORT/" \
     -e '/{{if getenv "ENTRY_BACKUP"}}/,/{{end}}/d' /etc/confd/templates/haproxy.tmpl > /tmp/haproxy.cfg
 if [ -n "$ENTRY_BACKUP" ]; then
   # 迁移期旧主库只进写口(第一个 default-server 所在的 pg_primary)

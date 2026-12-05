@@ -1,6 +1,7 @@
 # 库入口(Patroni 官方 HAProxy 模板的写法),两个口:
 #   写口:每秒问每个成员 /primary,只转给主;一个后端被判下线的那一刻掐断所有经它的连接,客户端连接池立刻重连到新主。
-#   读口:每秒问每个成员 /read-only?lag=<字节>(主库答可用;从库落后超过阈值答不可用;主库停了从库仍答可用),
+#   读口:每秒对每个成员查两步,都过才合格:它的数据库端口连得上;它的 /read-only?lag=<字节> 答 200
+#         (主库答可用;从库落后超过阈值答不可用;主库停了从库仍答可用)。头一步兜住「数据库进程挂了、选主组件仍持有主身份照答可用」。
 #         首选本机成员,本机不合格时在其余合格成员间分摊。读口不判谁是主。
 # 连接上限按全舰队算(四台入口的读口全退到一份库上:4 x 270 + 写连接现用量 <= 每份库上限的 70%):
 # 写口 4000;读口每成员 270、合计 800;入口台数或写连接用量变了要重算。
@@ -44,14 +45,24 @@ listen pg_primary
 listen pg_read
     bind *:{{getenv "ENTRY_READ_PORT"}}
     maxconn 800
-    option httpchk GET /read-only?lag={{getenv "ENTRY_READ_LAG_BYTES"}}
-    http-check expect status 200
     # 本机成员不合格时,其余合格成员一起接读连接(不压在第一台上)。
     option allbackups
-    # 被判不合格即掐断经它的读连接;本机恢复时不掐备用成员上的连接,新连接自然回本机。
-    default-server inter 1s fall 2 rise 2 maxconn 270 on-marked-down shutdown-sessions check-ssl verify required ca-file /tls/ca.crt crt /tls/node.pem
+    # 成员是否合格跟随它的检查后端(read_check_<成员>)。被判不合格即掐断经它的读连接;本机恢复时不掐备用成员上的连接,新连接自然回本机。
+    default-server maxconn 270 on-marked-down shutdown-sessions
 # BEGIN-SERVERS
-{{range gets "/members/*"}}{{$d := json .Value}}    server {{base .Key}} {{index (split (index (split $d.conn_url "/") 2) ":") 0}}:{{index (split (index (split $d.conn_url "/") 2) ":") 1}} check port {{index (split (index (split $d.api_url "/") 2) ":") 1}}{{if ne (base .Key) (getenv "ENTRY_LOCAL_MEMBER")}} backup{{end}}
+{{range gets "/members/*"}}{{$d := json .Value}}    server {{base .Key}} {{index (split (index (split $d.conn_url "/") 2) ":") 0}}:{{index (split (index (split $d.conn_url "/") 2) ":") 1}} track read_check_{{base .Key}}/{{base .Key}}{{if ne (base .Key) (getenv "ENTRY_LOCAL_MEMBER")}} backup{{end}}
+{{end}}# END-SERVERS
+
+# 读口的检查后端,每个成员一个,不接流量。HAProxy 2.8 的检查步骤按后端写死端口,不能按成员取,所以按成员拆开。
+# 第一步只建连、不发数据、正常关闭(不用默认的复位关闭),库不为它记日志;第二步带证书问选主组件。
+# BEGIN-SERVERS
+{{range gets "/members/*"}}{{$d := json .Value}}backend read_check_{{base .Key}}
+    option tcp-check
+    tcp-check connect port {{index (split (index (split $d.conn_url "/") 2) ":") 1}} linger
+    tcp-check connect default linger
+    tcp-check send "GET /read-only?lag={{getenv "ENTRY_READ_LAG_BYTES"}} HTTP/1.0\r\n\r\n"
+    tcp-check expect rstring "^HTTP/1\.[01] 200 "
+    server {{base .Key}} {{index (split (index (split $d.conn_url "/") 2) ":") 0}}:{{index (split (index (split $d.conn_url "/") 2) ":") 1}} check port {{index (split (index (split $d.api_url "/") 2) ":") 1}} inter 1s fall 2 rise 2 check-ssl verify required ca-file /tls/ca.crt crt /tls/node.pem
 {{end}}# END-SERVERS
 
 # 平台健康探针:入口进程在跑就回 200

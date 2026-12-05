@@ -5,7 +5,8 @@
   /primary:持有主身份 200,否则 503(关库后放下主身份之前仍答 200)。
   /read-only:持有主身份 200;否则库在跑且落后不超过 lag 时 200,其余 503。主库停了从库仍按最后已知位置比,不算落后。
   持有主身份即答 200,与库进程在不在无关(Patroni 4.1.1 patroni/api.py 344–350 行):数据库进程挂了而选主组件仍持有主身份时,
-  两个检查地址都继续答可用 —— 演练里即库端口关闭、主身份不放下。
+  两个检查地址都继续答可用 —— 演练里即库端口关闭、主身份不放下;读口的检查另连库端口,由这一步判它不合格。
+库端口上只建连、不发启动包的连接(读口检查的头一步)不算会话。
 入口 k(1..3)的本机成员是 m<k>,写口 5000+10(k-1),读口 5001+10(k-1),统计口 9990+k。
 """
 import csv
@@ -35,6 +36,7 @@ class Member:
         self.lag_bytes = 0
         self.listener = None
         self.sessions = set()
+        self.started = set()
         self.lag_queries = set()
         check = socket.create_server(('127.0.0.1', check_port), reuse_port=True, backlog=128)
         threading.Thread(target=self.serve_checks, args=(check,), daemon=True).start()
@@ -76,6 +78,7 @@ class Member:
         with self.lock:
             listener, self.listener = self.listener, None
             sessions, self.sessions = self.sessions, set()
+            self.started = set()
         listener.shutdown(socket.SHUT_RDWR)
         listener.close()
         for session in sessions:
@@ -88,7 +91,7 @@ class Member:
 
     def session_count(self):
         with self.lock:
-            return len(self.sessions)
+            return len(self.started)
 
     def accept_sessions(self, listener):
         while True:
@@ -106,13 +109,18 @@ class Member:
     def hold_session(self, session):
         try:
             session.sendall(self.name.encode() + b'\n')
-            while session.recv(1024):
-                continue
+            if session.recv(1024):
+                with self.lock:
+                    if session in self.sessions:
+                        self.started.add(session)
+                while session.recv(1024):
+                    continue
         except OSError:
             pass
         session.close()
         with self.lock:
             self.sessions.discard(session)
+            self.started.discard(session)
 
 
 def close_quietly(session):
@@ -284,27 +292,16 @@ def primary_down(members, probes, seconds):
     return result
 
 
-def primary_process_dead(members, probes, seconds):
-    """主库的数据库进程挂了、选主组件仍持有主身份:两个检查地址继续答可用。如实记下每台读口的表现与恢复用时。"""
+def primary_process_dead(members, probes):
+    """主库的数据库进程挂了、选主组件仍持有主身份(两个检查地址照答可用):库端口连不上,主库那台的读口照「本机不合格」退走;
+    其余机器的读口照常。"""
     primary = next(member for member in members if member.primary)
+    entry = next(entry for entry in ENTRIES if entry['local'] == primary.name)
     began = time.monotonic()
-    primary.stop()
-    time.sleep(seconds / 2)
-    states = {entry['name']: read_states(entry).get(primary.name) for entry in ENTRIES}
-    time.sleep(seconds / 2)
-    restarted = time.monotonic()
-    primary.start()
-    time.sleep(3)
-    result = {}
-    for entry in ENTRIES:
-        records = probes.window(entry['name'], began, restarted)
-        failures = [round((item['started'] - began) * 1000) for item in records if item['landed'] is None]
-        after = probes.window(entry['name'], restarted, time.monotonic())
-        first_success = min((item['started'] for item in after if item['landed']), default=None)
-        result[entry['name']] = {**summary(records, entry['local']), 'seconds': seconds,
-                                 'first_failure_ms': min(failures, default=0), 'last_failure_ms': max(failures, default=0),
-                                 'recovered_after_restart_ms': None if first_success is None else round((first_success - restarted) * 1000),
-                                 'primary_check_state_midway': states[entry['name']], 'primary_machine': entry['local'] == primary.name}
+    result = local_degrades(members, probes, entry, primary, primary.stop, primary.start)
+    ended = time.monotonic()
+    result['others'] = {other['name']: summary(probes.window(other['name'], began, ended), other['local'])
+                        for other in ENTRIES if other is not entry}
     return result
 
 
@@ -349,9 +346,11 @@ def all_replicas_lag(members):
         # 每台入口逐台压:超过上限的连接在入口排队,不会落到库上。
         for _ in range(320):
             try:
-                sockets.append(socket.create_connection(('127.0.0.1', entry['read_port']), timeout=5))
+                client = socket.create_connection(('127.0.0.1', entry['read_port']), timeout=5)
+                client.sendall(b'startup\n')
             except OSError:
                 continue
+            sockets.append(client)
             time.sleep(0.003)
         time.sleep(1.5)
         on_primary.append(primary.session_count())
@@ -383,7 +382,7 @@ def main():
                          lambda: lagging.set(lag_bytes=LAG_THRESHOLD_BYTES + 1), lambda: lagging.set(lag_bytes=0))
     stop = local_degrades(members, probes, ENTRIES[2], stopped, stopped.stop, stopped.start)
     down = primary_down(members, probes, int(os.environ.get('DRILL_PRIMARY_DOWN_SECONDS', '60')))
-    dead = primary_process_dead(members, probes, int(os.environ.get('DRILL_PRIMARY_PROCESS_DEAD_SECONDS', '20')))
+    dead = primary_process_dead(members, probes)
     switched = switchovers(members, probes, int(os.environ.get('DRILL_CYCLES', '20')))
     probes.running = False
     limits = all_replicas_lag(members)

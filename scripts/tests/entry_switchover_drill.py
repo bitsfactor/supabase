@@ -2,6 +2,7 @@
 
 由 test_entry_switchover.py 放进容器运行,与真实 HAProxy 共用网络命名空间;结果以一行 JSON 写到标准输出。
 假成员:库端口(接受连接即回一行自己的名字,一直保持到对端关闭)+ /primary 检查口(主 200,其它 503)。
+库端口上只建连、不发启动包的连接(入口读口检查的头一步)不算会话,也不算落到从库。
 每轮切主按 Patroni 计划切换的顺序与 2026-12-05 线上时间线重放:旧主关库(检查口仍答主)→ 0.5 秒后放下主身份
 → 新主成为主 → 入口判旧主下线
 → 1.18 秒后旧主以从库身份重新开放库端口 → 入口判新主上线 → 静置后核对。
@@ -33,6 +34,7 @@ class Member:
         self.primary = False
         self.listener = None
         self.sessions = set()
+        self.started = set()
         self.replica_accepts = 0
         check = socket.create_server(('127.0.0.1', check_port), reuse_port=True)
         threading.Thread(target=self.serve_checks, args=(check,), daemon=True).start()
@@ -60,6 +62,7 @@ class Member:
         with self.lock:
             listener, self.listener = self.listener, None
             sessions, self.sessions = self.sessions, set()
+            self.started = set()
         listener.shutdown(socket.SHUT_RDWR)
         listener.close()
         for session in sessions:
@@ -83,21 +86,28 @@ class Member:
                 if listener is not self.listener:
                     close_quietly(session)
                     return
-                if not self.primary:
-                    self.replica_accepts += 1
+                replica = not self.primary
                 self.sessions.add(session)
-            threading.Thread(target=self.hold_session, args=(session,), daemon=True).start()
+            threading.Thread(target=self.hold_session, args=(session, replica), daemon=True).start()
 
-    def hold_session(self, session):
+    def hold_session(self, session, replica):
+        """接受时不是主的成员,收到启动包才记一次落到从库。"""
         try:
             session.sendall(self.name.encode() + b'\n')
-            while session.recv(1024):
-                continue
+            if session.recv(1024):
+                with self.lock:
+                    if session in self.sessions:
+                        self.started.add(session)
+                        if replica:
+                            self.replica_accepts += 1
+                while session.recv(1024):
+                    continue
         except OSError:
             pass
         session.close()
         with self.lock:
             self.sessions.discard(session)
+            self.started.discard(session)
 
     def replica_residue(self):
         """非主成员上仍连着的会话数;核对后断开,使每轮互不影响。"""
@@ -105,9 +115,10 @@ class Member:
             if self.primary:
                 return 0
             sessions, self.sessions = self.sessions, set()
+            started, self.started = self.started, set()
         for session in sessions:
             close_quietly(session)
-        return len(sessions)
+        return len(started)
 
 
 def close_quietly(session):
