@@ -416,7 +416,9 @@ config_schema:
     default: ""
     help: "主库为此从库建的物理复制槽名(supabase.deploy 默认派生 <节点>_slot)。"
 
+# 平台的 5432 由 db-sh 登记，5433 由 Patroni 登记。旧栈的实际绑定由 Compose 决定。
 exposed_ports:
+  - 6543
   - 61222
 
 # Healthcheck — Kong answers 401 ("No API key") on /auth/v1/health:

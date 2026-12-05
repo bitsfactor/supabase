@@ -130,11 +130,12 @@ config_schema:
     type: text
     default: ""
     help: 仅一次性迁移用(备用集群),平时留空
+  # Compose 决定远端连接默认值。平台用清单里的端口默认值识别本机端口配置。
   - key: PT_STANDBY_PORT
     label: 迁移期:现主库的直连库端口
     type: text
-    default: "5433"
-    help: 直连库口 5433(5432 是连接池,物理复制不能走它)
+    default: ""
+    help: 留空时 Compose 使用远端直连库口 5433。物理复制请使用直连端口。
   - key: PT_STANDBY_SLOT
     label: 迁移期:现主库上的复制槽名
     type: text
@@ -155,7 +156,12 @@ config_schema:
 # 超级用户口令默认引用 system_config;根密钥仅显式配置时管理,不复制正式密钥。
 
 exposed_ports:
+  - 2379
+  - 2380
   - 5000
+  - 5001
+  - 5433
+  - 8008
 
 # 库入口的健康探针(HAProxy monitor-uri,compose 把容器 8009 发布到本机 127.0.0.1:8009):入口进程在跑就是 200;库本身的健康看应急系统状态。
 healthcheck:
