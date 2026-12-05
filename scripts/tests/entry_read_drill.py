@@ -4,6 +4,8 @@
 假成员按 Patroni 4.1.1 的 /primary 与 /read-only?lag=<字节> 表现回答:
   /primary:持有主身份 200,否则 503(关库后放下主身份之前仍答 200)。
   /read-only:持有主身份 200;否则库在跑且落后不超过 lag 时 200,其余 503。主库停了从库仍按最后已知位置比,不算落后。
+  持有主身份即答 200,与库进程在不在无关(Patroni 4.1.1 patroni/api.py 344–350 行):数据库进程挂了而选主组件仍持有主身份时,
+  两个检查地址都继续答可用 —— 演练里即库端口关闭、主身份不放下。
 入口 k(1..3)的本机成员是 m<k>,写口 5000+10(k-1),读口 5001+10(k-1),统计口 9990+k。
 """
 import csv
@@ -282,6 +284,30 @@ def primary_down(members, probes, seconds):
     return result
 
 
+def primary_process_dead(members, probes, seconds):
+    """主库的数据库进程挂了、选主组件仍持有主身份:两个检查地址继续答可用。如实记下每台读口的表现与恢复用时。"""
+    primary = next(member for member in members if member.primary)
+    began = time.monotonic()
+    primary.stop()
+    time.sleep(seconds / 2)
+    states = {entry['name']: read_states(entry).get(primary.name) for entry in ENTRIES}
+    time.sleep(seconds / 2)
+    restarted = time.monotonic()
+    primary.start()
+    time.sleep(3)
+    result = {}
+    for entry in ENTRIES:
+        records = probes.window(entry['name'], began, restarted)
+        failures = [round((item['started'] - began) * 1000) for item in records if item['landed'] is None]
+        after = probes.window(entry['name'], restarted, time.monotonic())
+        first_success = min((item['started'] for item in after if item['landed']), default=None)
+        result[entry['name']] = {**summary(records, entry['local']), 'seconds': seconds,
+                                 'first_failure_ms': min(failures, default=0), 'last_failure_ms': max(failures, default=0),
+                                 'recovered_after_restart_ms': None if first_success is None else round((first_success - restarted) * 1000),
+                                 'primary_check_state_midway': states[entry['name']], 'primary_machine': entry['local'] == primary.name}
+    return result
+
+
 def switchovers(members, probes, cycles):
     """按 Patroni 计划切换的顺序(与写口演练同一时间线)循环切主;每台读口照常每 100 毫秒新连一次。"""
     results = []
@@ -357,10 +383,12 @@ def main():
                          lambda: lagging.set(lag_bytes=LAG_THRESHOLD_BYTES + 1), lambda: lagging.set(lag_bytes=0))
     stop = local_degrades(members, probes, ENTRIES[2], stopped, stopped.stop, stopped.start)
     down = primary_down(members, probes, int(os.environ.get('DRILL_PRIMARY_DOWN_SECONDS', '60')))
+    dead = primary_process_dead(members, probes, int(os.environ.get('DRILL_PRIMARY_PROCESS_DEAD_SECONDS', '20')))
     switched = switchovers(members, probes, int(os.environ.get('DRILL_CYCLES', '20')))
     probes.running = False
     limits = all_replicas_lag(members)
     print(json.dumps({'baseline': baseline, 'local_lagging': lag, 'local_stopped': stop, 'primary_down': down,
+                      'primary_process_dead': dead,
                       'switchovers': switched, 'all_replicas_lag': limits,
                       'lag_queries': sorted({value for member in members for value in member.lag_queries})}), flush=True)
 

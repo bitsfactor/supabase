@@ -1,8 +1,9 @@
 """库入口演练:真实 HAProxy 2.8 跑本仓入口模板 + 假成员。
 写口:循环切主 20 次,没有一条连接落到非主成员。
-读口:三台入口各自首选本机成员;本机落后超阈值或停掉、主库停 60 秒、循环切主 20 次、三台从库同时落后。
+读口:三台入口各自首选本机成员;本机落后超阈值或停掉、主库停 60 秒、主库数据库进程挂了而选主组件仍持有主身份、循环切主 20 次、三台从库同时落后。
+入口配置由 confd 同款 Go 模板引擎渲染真实模板(entry_template_render.go)。
 
-需要本机 docker(haproxy:2.8-alpine、python:3.13-alpine),写口约两分半钟、读口约五分钟,默认跳过;运行:
+需要本机 docker(haproxy:2.8-alpine、python:3.13-alpine)与 go,写口约两分半钟、读口约五分钟,默认跳过;运行:
 PATRONI_ENTRY_DRILL=1 python3 -m unittest -v scripts.tests.test_entry_switchover
 容器只用下面四个固定名字,开始前和结束后按名字删除,不动其它 docker 对象。
 """
@@ -10,7 +11,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import tempfile
 import unittest
@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PATRONI = ROOT / 'docker/patroni'
 DRILL = Path(__file__).with_name('entry_switchover_drill.py')
 READ_DRILL = Path(__file__).with_name('entry_read_drill.py')
+RENDERER = Path(__file__).with_name('entry_template_render.go')
 BACKEND_CONTAINER = 'entry-drill-backend'
 ENTRY_CONTAINER = 'entry-drill-haproxy'
 MEMBERS = [('m1', 15431, 18001), ('m2', 15432, 18002), ('m3', 15433, 18003)]
@@ -32,23 +33,18 @@ PRIMARY_DOWN_SECONDS = int(os.environ.get('PATRONI_ENTRY_DRILL_PRIMARY_DOWN_SECO
 
 
 def entry_configuration(local='m1', write_port=5000, read_port=5001, stats_port=9999, state_path='/tmp/primary-startup.state'):
-    """按 confd 的做法展开模板(读口里非本机成员带 backup);只去掉检查口的证书项(假成员不带 TLS),另开一个本机统计口供演练读状态。"""
-    template = (PATRONI / 'confd/templates/haproxy.tmpl').read_text()
-
-    def servers(block):
-        read = 'ENTRY_LOCAL_MEMBER' in block.group(0)
-        return ''.join(f'    server {name} 127.0.0.1:{port} check port {check}{" backup" if read and name != local else ""}\n'
-                       for name, port, check in MEMBERS)
-
-    configuration = re.sub(r'# BEGIN-SERVERS.*?# END-SERVERS\n', servers, template, flags=re.S)
-    configuration = re.sub(r'\{\{if getenv "ENTRY_BACKUP"\}\}.*?\{\{end\}\}\n', '', configuration, flags=re.S)
-    for name, value in (('ENTRY_PORT', write_port), ('ENTRY_READ_PORT', read_port), ('ENTRY_READ_LAG_BYTES', LAG_THRESHOLD_BYTES)):
-        configuration = configuration.replace('{{getenv "%s"}}' % name, str(value))
+    """用 confd 同款 Go 模板引擎渲染真实入口模板(成员表与启动参数同入口容器);只去掉检查口的证书项(假成员不带 TLS),另开一个本机统计口供演练读状态。"""
+    members = {name: {'conn_url': f'postgres://127.0.0.1:{port}/postgres', 'api_url': f'http://127.0.0.1:{check}/patroni'}
+               for name, port, check in MEMBERS}
+    environment = {**os.environ, 'ENTRY_PORT': str(write_port), 'ENTRY_READ_PORT': str(read_port),
+                   'ENTRY_READ_LAG_BYTES': str(LAG_THRESHOLD_BYTES), 'ENTRY_LOCAL_MEMBER': local, 'ENTRY_BACKUP': ''}
+    configuration = subprocess.run(['go', 'run', str(RENDERER), str(PATRONI / 'confd/templates/haproxy.tmpl'), json.dumps(members)],
+                                   check=True, capture_output=True, text=True, env=environment, timeout=300).stdout
     configuration = configuration.replace(' check-ssl verify required ca-file /tls/ca.crt crt /tls/node.pem', '')
     configuration = configuration.replace('server-state-file /tmp/primary-startup.state', f'server-state-file {state_path}')
     configuration = configuration.replace('stats socket /tmp/haproxy.sock', f'stats socket /tmp/haproxy-{stats_port}.sock')
     configuration = configuration.replace('global\n', f'global\n    stats socket ipv4@127.0.0.1:{stats_port} level admin\n', 1)
-    if '{{' in configuration or 'check-ssl' in configuration:
+    if 'check-ssl' in configuration:
         raise ValueError('entry template changed; update the drill rendering')
     return configuration
 
@@ -180,6 +176,16 @@ class EntryReadTests(unittest.TestCase):
                 else:
                     self.assertEqual(row['failures'], 0)
                     self.assertEqual(list(row['landed']), [row['local']])
+        # 主库数据库进程挂了而选主组件仍持有主身份:检查照答可用,入口不判它下线。主库那台的读口不退到别的成员(读失败,
+        # 这段时间这台的写同样失败);其余机器的读口照常。失败条数与时长由上面的打印如实给出。
+        for name, row in result['primary_process_dead'].items():
+            with self.subTest(primary_process_dead=name):
+                self.assertGreater(row['attempts'], 0)
+                if row['primary_machine']:
+                    self.assertTrue(row['primary_check_state_midway'].startswith('UP'), row)
+                    self.assertLessEqual(set(row['landed']), {row['local']})
+                else:
+                    self.assertEqual((row['failures'], list(row['landed'])), (0, [row['local']]))
         for number, row in enumerate(result['switchovers'], 1):
             for entry in ('e1', 'e2', 'e3'):
                 with self.subTest(cycle=number, entry=entry):
