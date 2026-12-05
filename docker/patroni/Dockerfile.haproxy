@@ -1,4 +1,4 @@
-# 库入口:每台库机器一个。只把连接转给 Patroni 说「我是主」的那台,换主时掐断旧连接;后端表由 confd 从 etcd 里 Patroni 的成员表渲染。
+# 库入口:每台库机器一个。写口只把连接转给 Patroni 说「我是主」的那台,换主时掐断旧连接;读口首选本机成员;后端表由 confd 从 etcd 里 Patroni 的成员表渲染。
 ARG HAPROXY_TAG=2.8-alpine
 FROM haproxy:${HAPROXY_TAG}
 USER root

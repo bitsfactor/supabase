@@ -1,7 +1,11 @@
-# 库入口(Patroni 官方 HAProxy 模板的写法):每秒问每个成员 /primary,只转给主;
-# 一个后端被判下线的那一刻掐断所有经它的连接,客户端连接池立刻重连到新主。
+# 库入口(Patroni 官方 HAProxy 模板的写法),两个口:
+#   写口:每秒问每个成员 /primary,只转给主;一个后端被判下线的那一刻掐断所有经它的连接,客户端连接池立刻重连到新主。
+#   读口:每秒问每个成员 /read-only?lag=<字节>(主库答可用;从库落后超过阈值答不可用;主库停了从库仍答可用),
+#         首选本机成员,本机不合格时在其余合格成员间分摊。读口不判谁是主。
+# 连接上限按全舰队算(四台入口的读口全退到一份库上:4 x 270 + 写连接现用量 <= 每份库上限的 70%):
+# 写口 4000;读口每成员 270、合计 800;入口台数或写连接用量变了要重算。
 global
-    maxconn 4000
+    maxconn 4800
     server-state-file /tmp/primary-startup.state
     # 重载后旧进程不再检查后端,最多保留旧会话 30 秒,然后由客户端重连。
     hard-stop-after 30s
@@ -25,6 +29,7 @@ defaults
 
 listen pg_primary
     bind *:{{getenv "ENTRY_PORT"}}
+    maxconn 4000
     option httpchk GET /primary
     http-check expect status 200
     # 首次提升后新主上线即关闭旧主备用会话,避免长连接继续写入旧时间线。
@@ -35,6 +40,20 @@ listen pg_primary
 # 迁移期:旧主库当「备用后端」(不做健康检查,只在 Patroni 成员里没有主的时候接流量);迁移完成后清空 ENTRY_BACKUP
 {{if getenv "ENTRY_BACKUP"}}    server legacy {{getenv "ENTRY_BACKUP"}} backup
 {{end}}
+
+listen pg_read
+    bind *:{{getenv "ENTRY_READ_PORT"}}
+    maxconn 800
+    option httpchk GET /read-only?lag={{getenv "ENTRY_READ_LAG_BYTES"}}
+    http-check expect status 200
+    # 本机成员不合格时,其余合格成员一起接读连接(不压在第一台上)。
+    option allbackups
+    # 被判不合格即掐断经它的读连接;本机恢复时不掐备用成员上的连接,新连接自然回本机。
+    default-server inter 1s fall 2 rise 2 maxconn 270 on-marked-down shutdown-sessions check-ssl verify required ca-file /tls/ca.crt crt /tls/node.pem
+# BEGIN-SERVERS
+{{range gets "/members/*"}}{{$d := json .Value}}    server {{base .Key}} {{index (split (index (split $d.conn_url "/") 2) ":") 0}}:{{index (split (index (split $d.conn_url "/") 2) ":") 1}} check port {{index (split (index (split $d.api_url "/") 2) ":") 1}}{{if ne (base .Key) (getenv "ENTRY_LOCAL_MEMBER")}} backup{{end}}
+{{end}}# END-SERVERS
+
 # 平台健康探针:入口进程在跑就回 200
 frontend health
     mode http

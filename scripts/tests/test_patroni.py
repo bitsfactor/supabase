@@ -84,6 +84,43 @@ class PatroniTests(unittest.TestCase):
         self.assertIn('\n    option redispatch 1\n', template)
         self.assertIn('server legacy {{getenv "ENTRY_BACKUP"}} backup', template)
 
+    def test_entry_read_port_prefers_the_local_member_and_never_judges_the_primary(self):
+        template = (PATRONI / 'confd/templates/haproxy.tmpl').read_text()
+        read = template[template.index('listen pg_read'):template.index('frontend health')]
+        write = template[template.index('listen pg_primary'):template.index('listen pg_read')]
+        defaults = next(line for line in read.splitlines() if line.strip().startswith('default-server '))
+        # 行为由 test_entry_switchover 的读口演练验证(需 docker,默认跳过);这里守住配置不被改回。
+        self.assertIn('option httpchk GET /read-only?lag={{getenv "ENTRY_READ_LAG_BYTES"}}', read)
+        self.assertNotIn('/primary', read)
+        self.assertIn('option allbackups', read)
+        self.assertIn('{{if ne (base .Key) (getenv "ENTRY_LOCAL_MEMBER")}} backup{{end}}', read)
+        self.assertIn('on-marked-down shutdown-sessions', defaults)
+        self.assertNotIn('shutdown-backup-sessions', defaults)
+        self.assertIn('check-ssl verify required', defaults)
+        self.assertIn(' maxconn 270 ', defaults)
+        self.assertIn('\n    maxconn 800\n', read)
+        self.assertIn('\n    maxconn 4000\n', write)
+        self.assertIn('global\n    maxconn 4800\n', template)
+        compose = yaml.safe_load((PATRONI / 'service/docker-compose.yml').read_text())['services']['ha']
+        self.assertIn('5001:5001', compose['ports'])
+        self.assertEqual(compose['environment']['ENTRY_READ_PORT'], '5001')
+        self.assertEqual(compose['environment']['ENTRY_LOCAL_MEMBER'], '${PT_NAME}')
+        self.assertEqual(compose['environment']['ENTRY_READ_LAG_BYTES'], '16777216')
+
+    def test_entry_refuses_to_start_without_its_read_parameters(self):
+        complete = {'PATH': os.environ['PATH'], 'PT_ETCD_HOSTS': '192.0.2.2:2379', 'ENTRY_READ_PORT': '5001',
+                    'ENTRY_LOCAL_MEMBER': 'fixture', 'ENTRY_READ_LAG_BYTES': '16777216'}
+        cases = [{key: value for key, value in complete.items() if key != name}
+                 for name in ('ENTRY_READ_PORT', 'ENTRY_LOCAL_MEMBER', 'ENTRY_READ_LAG_BYTES')]
+        cases += [{**complete, 'ENTRY_READ_LAG_BYTES': '16MB'}, {**complete, 'ENTRY_READ_PORT': '50o1'},
+                  {**complete, 'ENTRY_LOCAL_MEMBER': ''}]
+        for environment in cases:
+            with self.subTest(environment=environment):
+                result = subprocess.run(['sh', str(PATRONI / 'ha-entrypoint.sh')], env=environment,
+                                        capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertRegex(result.stderr, 'ENTRY_READ_PORT|ENTRY_LOCAL_MEMBER|ENTRY_READ_LAG_BYTES')
+
     def test_service_configuration_isolates_rehearsal_with_unchanged_defaults(self):
         manifest = yaml.safe_load((ROOT / '.deploy.patroni.yaml').read_text())
         fields = {item['key']: item for item in manifest['config_schema']}

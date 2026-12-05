@@ -5,7 +5,9 @@
 
 ## 入口启动与重载
 
-HAProxy 2.8 的初始 UP 状态不能证明成员是主库。`ha-startup-state.py` 在初次启动和每次 confd 重载之前，为需要 `/primary` 检查的后端写原生版本 1 状态文件：DOWN、健康计数零、检查启用；之后仍由 HAProxy 的原有检查决定上线。无检查的迁移期旧主备用后端保持原策略。没有新增选主逻辑或循环任务。
+入口两个口:写口(`ENTRY_PORT`)只通主库(`/primary`);读口(`ENTRY_READ_PORT`)首选本机成员(`ENTRY_LOCAL_MEMBER`),本机不合格时在其余合格成员间分摊,判据是 `/read-only?lag=<ENTRY_READ_LAG_BYTES>`。读口三个参数由编排文件传入,缺了入口不启动。
+
+HAProxy 2.8 的初始 UP 状态不能证明成员合格。`ha-startup-state.py` 在初次启动和每次 confd 重载之前，为两个口里每个受检后端(含读口的备用成员)写原生版本 1 状态文件：DOWN、健康计数零、检查启用；之后仍由 HAProxy 的原有检查决定上线。无检查的迁移期旧主备用后端保持原策略。没有新增选主逻辑或循环任务。
 
 ## 本地提交检查
 

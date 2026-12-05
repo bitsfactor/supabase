@@ -95,11 +95,14 @@ services:
     container_name: pt-ha
     restart: unless-stopped
     depends_on: {tls-init: {condition: service_completed_successfully}}
-    ports: ["5000:5000", "127.0.0.1:8009:8009"]      # 8009 = 平台健康探针(只对本机开放)
+    ports: ["5000:5000", "5001:5001", "127.0.0.1:8009:8009"]      # 5000 = 写口,5001 = 读口,8009 = 平台健康探针(只对本机开放)
     volumes: ["pt-tls:/tls:ro"]
     mem_limit: 256m
     environment:
       ENTRY_PORT: "5000"
+      ENTRY_READ_PORT: "5001"
+      ENTRY_LOCAL_MEMBER: ${PT_NAME}      # 读口首选的本机成员 = 本机 Patroni 成员名
+      ENTRY_READ_LAG_BYTES: "16777216"      # 读口落后阈值 16 兆字节;全舰队同一个值,改它 = 逐台重建入口
       PT_SCOPE: ${PT_SCOPE:-supabase-main}
       PT_ETCD_HOSTS: ${PT_ETCD_HOSTS}      # 非投票机也要能读 etcd(confd 盯成员表)
       ENTRY_BACKUP: ${ENTRY_BACKUP:-}      # 仅迁移期:旧主库 IP:端口,当备用后端(迁移完清空)

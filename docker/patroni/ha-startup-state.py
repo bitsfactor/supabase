@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""HAProxy 2.8 原生状态文件：启动/重载先 DOWN，实际健康检查通过才接流。"""
+"""HAProxy 2.8 原生状态文件：启动/重载时写口、读口的每个受检后端(含读口的备用成员)先 DOWN，实际健康检查通过才接流。"""
 import ipaddress
 import os
 from pathlib import Path
@@ -19,19 +19,21 @@ def render_state(configuration):
             continue
         if fields[0] in ('listen', 'backend', 'frontend', 'defaults', 'global'):
             backend = fields[1] if fields[0] in ('listen', 'backend') else None
-        if backend != 'pg_primary' or fields[0] != 'server' or 'backup' in fields:
+            server_index = 0
+        # 迁移期的旧主库备用后端不做检查,保持原策略;其余后端(含读口的备用成员)都必须受检。
+        if backend is None or fields[0] != 'server' or ('backup' in fields and 'check' not in fields):
             continue
         server_index += 1
         host, separator, port = fields[2].rpartition(':')
         if not separator or not port.isdigit() or 'check' not in fields or 'port' not in fields:
-            raise ValueError('primary_backend_health_configuration_missing')
+            raise ValueError('backend_health_configuration_missing')
         host = str(ipaddress.ip_address(host.strip('[]')))
         check_port = fields[fields.index('port') + 1]
         if not check_port.isdigit() or not 1 <= int(port) <= 65535 or not 1 <= int(check_port) <= 65535:
             raise ValueError('primary_backend_health_port_invalid')
         # 名称匹配，不强制后端/服务器编号；无维护位，检查保持启用，健康计数为零。
         # HCHK_STATUS_INI=1，result UNKNOWN=0；status=0 会使原生检查完成函数直接返回，永远不能恢复。
-        rows.append(f'1 pg_primary {server_index} {fields[1]} {host} 0 0 1 1 0 1 0 0 6 0 0 0 - {port} - 0 {check_port} - - 0')
+        rows.append(f'1 {backend} {server_index} {fields[1]} {host} 0 0 1 1 0 1 0 0 6 0 0 0 - {port} - 0 {check_port} - - 0')
     return '\n'.join(rows) + '\n'
 
 
