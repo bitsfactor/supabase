@@ -16,6 +16,14 @@ ROOT = Path(__file__).resolve().parents[2]
 PATRONI = ROOT / 'docker/patroni'
 
 
+# 平台(one)写环境文件与跑部署钩子的实现;本仓是 one 的子模块,钩子的测试走平台的真实路径
+PLATFORM_DEPLOY = Path(os.environ.get('ONE_PLATFORM_DEPLOY', ROOT.parents[1] / 'src/one/services_deploy.py'))
+
+
+def load_platform():
+    return load_module('one_services_deploy', PLATFORM_DEPLOY)
+
+
 def load_module(name, path):
     specification = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(specification)
@@ -270,16 +278,18 @@ class PatroniTests(unittest.TestCase):
                              [('pg_primary', 'm1', '0'), ('pg_primary', 'm2', '0'),
                               ('read_check_m1', 'm1', '0'), ('read_check_m2', 'm2', '0')])
 
-    def test_entry_reload_without_running_state_starts_every_backend_down(self):
-        """取不到运行状态(管理套接字不在)时全部下线起步并记日志;新工作进程开出套接字即确认重载。"""
+    def test_entry_reload_without_a_known_worker_does_not_reload(self):
+        """重载前取不到当前工作进程号(管理套接字不在)时不发重载信号、算失败:退出码非零、副本不变、目标文件换回运行中的配置。"""
         running = entry_configuration({'m1': '10.254.240.14:5432'})
         added = entry_configuration({'m1': '10.254.240.14:5432', 'm2': '192.0.2.2:5433'})
         with EntryFixture(running, '1\n# be_id\n', socket_after_reload=True) as fixture:
             result = fixture.run(added)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn('running server state unavailable', result.stderr)
-            self.assertEqual({row[5] for row in fixture.state_rows()}, {'0'})
-            self.assertEqual(fixture.running.read_text(), added)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('current worker unknown before reload', result.stderr)
+            self.assertIsNone(fixture.pid())
+            self.assertEqual(fixture.running.read_text(), running)
+            self.assertEqual(fixture.destination.read_text(), running)
+            self.assertEqual(fixture.files(), fixture.initial_files)
 
     def test_entry_reload_failure_keeps_the_running_copy_and_retries(self):
         """重载信号发出后工作进程没换:副本不变、目标文件换回运行中的配置、退出码非零并记日志;下一次渲染再重载成功。"""
@@ -298,10 +308,13 @@ class PatroniTests(unittest.TestCase):
             self.assertEqual(fixture.running.read_text(), added)
 
     def test_deploy_hook_derives_the_database_address_before_any_container_is_touched(self):
-        """部署钩子:库容器固定地址 = 子网最后一个可用地址,写进 .env;本机已有的固定网络子网不同、地址被别的容器占着、
-        子网不合法或太小时报错退出,.env 不动(编排文件不会被执行)。docker 命令用替身。"""
-        def network(subnet, holders):
-            return json.dumps([{'Name': 'patroni-fixed', 'IPAM': {'Config': [{'Subnet': subnet, 'Gateway': '10.254.240.1'}]},
+        """部署钩子经平台的真实路径运行:.env 由平台的写函数生成,钩子由平台跑钩子的那一段调起(配置在钩子的环境里)。
+        库容器固定地址 = 子网最后一个可用地址,按平台写法写进 .env(结果与平台把这个地址一并写进去完全相同);
+        本机已有的固定网络子网不同、网关就是这个地址、地址被别的容器占着、子网不合法或太小时报错退出,.env 不动。docker 命令用替身。"""
+        platform = load_platform()
+        manifest = platform.parse_deploy_yaml((ROOT / '.deploy.patroni.yaml').read_text())
+        def network(subnet, holders, gateway='10.254.240.1'):
+            return json.dumps([{'Name': 'patroni-fixed', 'IPAM': {'Config': [{'Subnet': subnet, 'Gateway': gateway}]},
                                 'Containers': {str(index): {'Name': name, 'IPv4Address': f'{address}/28'}
                                                for index, (name, address) in enumerate(holders.items())}}])
         cases = [
@@ -310,30 +323,37 @@ class PatroniTests(unittest.TestCase):
                                                                                                 'pt-ha': '10.254.240.3'}), '10.254.240.14'),
             ('other_subnet_size', '10.254.241.0/27', None, '10.254.241.30'),
             ('existing_network_differs', '10.254.241.0/28', network('10.254.240.0/28', {}), None),
+            ('gateway_is_the_address', '10.254.240.0/28', network('10.254.240.0/28', {}, gateway='10.254.240.14'), None),
             ('address_held_by_another_container', '10.254.240.0/28', network('10.254.240.0/28', {'pt-ha': '10.254.240.14'}), None),
             ('not_a_subnet', '10.254.240.5/28', None, None),
             ('too_small', '10.254.240.0/30', None, None),
+            ('missing', '', None, None),
         ]
+        # 平台写法要转义的值、带回车与空行的值、残留的旧地址项,都要原样过钩子
+        base = {'PT_NAME': 'fixture', 'PT_REST_PASSWORD': 'a"b\\c$d`e', 'PT_MIGRATION_SLOTS': 'x\ry\n\nz',
+                'PT_DB_ADDRESS': '192.0.2.99'}
         for name, subnet, inspected, expected in cases:
             with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                (root / 'docker').symlink_to(Path(__file__).with_name('fake-docker.sh'))
+                (root / 'bin').mkdir()
+                (root / 'bin/docker').symlink_to(Path(__file__).with_name('fake-docker.sh'))
+                (root / 'docker').symlink_to(ROOT / 'docker')
                 if inspected:
                     (root / 'network.json').write_text(inspected)
-                environment_file = root / '.env'
-                original = f'PT_NAME=fixture\nPT_DB_ADDRESS=192.0.2.99\nPT_NETWORK_SUBNET={subnet}\n'
-                environment_file.write_text(original)
-                result = subprocess.run([sys.executable, str(PATRONI / 'service/fixed-address.py'), 'prepare', str(environment_file)],
-                                        env={'PATH': f'{root}:{os.environ["PATH"]}', 'FAKE_NETWORK': str(root / 'network.json')},
-                                        capture_output=True, text=True, timeout=10)
+                environment = {**base, 'PT_NETWORK_SUBNET': subnet} if subnet else dict(base)
+                script = (f'set -euo pipefail\nINSTALL_DIR={directory}\ncd {directory}\n'
+                          + platform.render_env_file_block(environment) + platform.render_pre_deploy_block(manifest, environment))
+                result = subprocess.run(['bash', '-c', script], capture_output=True, text=True, timeout=10,
+                                        env={'PATH': f'{root}/bin:{os.environ["PATH"]}', 'FAKE_NETWORK': str(root / 'network.json')})
+                written = (root / '.env').read_bytes().decode()
                 if expected is None:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn('fixed-address:', result.stderr)
-                    self.assertEqual(environment_file.read_text(), original)
+                    self.assertEqual(written, platform.render_env_file(environment))
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(environment_file.read_text(),
-                                     f'PT_NAME=fixture\nPT_NETWORK_SUBNET={subnet}\nPT_DB_ADDRESS={expected}\n')
+                    self.assertEqual(sorted(written.split('\n')),
+                                     sorted(platform.render_env_file({**environment, 'PT_DB_ADDRESS': expected}).split('\n')))
 
     def test_service_configuration_isolates_rehearsal_with_unchanged_defaults(self):
         manifest = yaml.safe_load((ROOT / '.deploy.patroni.yaml').read_text())

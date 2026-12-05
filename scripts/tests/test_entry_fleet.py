@@ -18,6 +18,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 PATRONI = ROOT / 'docker/patroni'
 DRILL = Path(__file__).with_name('fleet_drill.py')
+# 平台(one)写 .env 与跑部署钩子的实现;本仓是 one 的子模块。演练里装机用它,与线上部署脚本同一段
+PLATFORM_DEPLOY = Path(os.environ.get('ONE_PLATFORM_DEPLOY', ROOT.parents[1] / 'src/one/services_deploy.py'))
 RUNNER = 'rwdrill-runner'
 IMAGES = {'rwdrill-patroni:test': ('Dockerfile', PATRONI), 'rwdrill-haproxy:test': ('Dockerfile.haproxy', PATRONI)}
 FROM_REVISION = os.environ.get('PATRONI_FLEET_FROM_REVISION', '')
@@ -59,13 +61,15 @@ class EntryFleetTests(unittest.TestCase):
                 docker('pull', image)
         for tag, (dockerfile, context) in IMAGES.items():
             docker('build', '-t', tag, '-f', str(context / dockerfile), str(context), timeout_seconds=1800)
-        docker('build', '-t', RUNNER_IMAGE, '-', input_text=f'FROM {PULLED[1]}\nRUN apk add --no-cache python3 py3-psycopg2 bash\n')
+        docker('build', '-t', RUNNER_IMAGE, '-', input_text=f'FROM {PULLED[1]}\nRUN apk add --no-cache python3 py3-psycopg2 py3-yaml bash\n')
         # 压连接上限时一个进程同时握着上千条连接
         docker('run', '-d', '--name', RUNNER, '--ulimit', 'nofile=65536:65536', '-v', '/var/run/docker.sock:/var/run/docker.sock', '--entrypoint', 'sleep',
                RUNNER_IMAGE, 'infinity')
         docker('exec', RUNNER, 'mkdir', '-p', '/drill')
         docker('cp', str(PATRONI), f'{RUNNER}:/drill/patroni')
         docker('cp', str(DRILL), f'{RUNNER}:/drill/fleet_drill.py')
+        docker('cp', str(PLATFORM_DEPLOY), f'{RUNNER}:/drill/one_services_deploy.py')
+        docker('cp', str(ROOT / '.deploy.patroni.yaml'), f'{RUNNER}:/drill/deploy.patroni.yaml')
         scenarios = SCENARIOS.split(',')
         if FROM_REVISION:
             with tempfile.TemporaryDirectory() as directory:
@@ -112,6 +116,12 @@ class EntryFleetTests(unittest.TestCase):
             with self.subTest(machine=step['machine']):
                 self.assertTrue(step['registered_within_ttl'], {key: step[key] for key in ('stopped_to_registered_ms', 'member_unregistered_after_stop_ms')})
                 self.assertIsNotNone(step['stopped_to_caught_up_ms'])
+        # 升级从库期间,其它机器经写口的写入(新连接与写池长连接)失败 0 次
+        for step in upgrades[:-1]:
+            for kind in ('write_new', 'write_pool'):
+                failures = {machine: row['failures'] for machine, row in step[kind].items() if machine != step['machine']}
+                with self.subTest(machine=step['machine'], kind=kind):
+                    self.assertEqual(failures, dict.fromkeys(failures, 0), step[kind])
         self.assertEqual({machine: changes for machine, changes in upgrades[-1]['entry_reloads_ms'].items() if changes}, {})
         switchover = next(step for step in result['steps'] if step['machine'] == 'switchover')
         self.assertTrue(switchover['command_ok'])

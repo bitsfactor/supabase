@@ -65,8 +65,7 @@ services:
     depends_on: {tls-init: {condition: service_completed_successfully}}
     shm_size: 16gb
     # 停库要等库自己关完(关库时写检查点):超时被强杀,下次启动要做崩溃恢复,离开成员登记更久。
-    # 测试库组实测从库 2.4–8.7 秒、主库 1.6 秒正常关完,已接近 docker 默认的 10 秒;线上数据与脏页远多于测试库组,
-    # 所以给到 120 秒。这是上限,不是等待时长:关完就走。
+    # 线上脏页多,docker 默认的 10 秒不够;120 秒是上限,不是等待时长:关完就走。
     stop_grace_period: 120s
     ports:
       - {target: *database_container_port, published: "5433"}

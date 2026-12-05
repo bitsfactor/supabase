@@ -3,11 +3,13 @@
 
 部署钩子(pre-deploy.sh)在 docker compose 动任何容器之前运行:
   fixed-address.py prepare <环境文件>
-读环境文件里的 PT_NETWORK_SUBNET,推导地址,对照本机已有的固定网络核对,通过后把 PT_DB_ADDRESS 写进同一个环境文件
+子网取自进程环境里的 PT_NETWORK_SUBNET(平台跑钩子时把本次部署的配置放进钩子的环境,与写进环境文件的是同一份取值;
+本脚本不解析环境文件)。推导地址,对照本机已有的固定网络核对,通过后把 PT_DB_ADDRESS 写进环境文件
 (编排文件里库容器的固定地址与入口连本机库的地址都取它)。任何一项不过就报错退出,编排文件不会被执行,旧容器原样在跑。
 """
 import ipaddress
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -36,14 +38,17 @@ def database_address(subnet_text):
 
 
 def check_existing_network(subnet_text, address, network):
-    """本机已有的固定网络(docker network inspect 的一项;没有这张网时为 None)必须就是这个子网,且地址没被库容器以外的容器占用。
-    子网不同时 compose 会先停掉旧库容器、再因地址不在网内建不起新的,所以必须在这里拦住。"""
+    """本机已有的固定网络(docker network inspect 的一项;没有这张网时为 None)必须就是这个子网,网关不是这个地址,
+    且地址没被库容器以外的容器占用。子网不同时 compose 会先停掉旧库容器、再因地址不在网内建不起新的,所以必须在这里拦住。"""
     if network is None:
         return
-    subnets = [entry.get('Subnet') for entry in (network.get('IPAM') or {}).get('Config') or []]
+    configurations = (network.get('IPAM') or {}).get('Config') or []
+    subnets = [entry.get('Subnet') for entry in configurations]
     if subnets != [subnet_text]:
         raise FixedAddressError(f'network {NETWORK_NAME} already exists with subnet {subnets}, configured {SUBNET_KEY}={subnet_text}; '
                                 'refusing before any container is touched')
+    if configurations[0].get('Gateway') == address:
+        raise FixedAddressError(f'address {address} is the gateway of {NETWORK_NAME}; refusing before any container is touched')
     for container in (network.get('Containers') or {}).values():
         holder = container.get('Name')
         if container.get('IPv4Address', '').split('/')[0] == address and holder != DATABASE_CONTAINER:
@@ -52,16 +57,11 @@ def check_existing_network(subnet_text, address, network):
 
 
 def with_address(environment_text, address):
-    """环境文件内容里 PT_DB_ADDRESS 换成(或补上)这个地址,其余行原样。"""
-    lines = [line for line in environment_text.splitlines() if not line.startswith(f'{ADDRESS_KEY}=')]
-    return '\n'.join(lines + [f'{ADDRESS_KEY}={address}']) + '\n'
-
-
-def environment_value(environment_text, key):
-    values = [line.split('=', 1)[1] for line in environment_text.splitlines() if line.startswith(f'{key}=')]
-    if not values:
-        raise FixedAddressError(f'{key} is missing from the environment file')
-    return values[-1]
+    """环境文件内容里 PT_DB_ADDRESS 换成(或补上)这个地址,其余行原样。
+    行只按换行符拆分(值里的其它控制字符原样保留);新行用平台写环境文件的写法(KEY="值"),地址里没有要转义的字符。"""
+    body = environment_text[:-1] if environment_text.endswith('\n') else environment_text
+    lines = [line for line in body.split('\n') if not line.startswith(f'{ADDRESS_KEY}=')] if body else []
+    return '\n'.join(lines + [f'{ADDRESS_KEY}="{address}"']) + '\n'
 
 
 def inspect_network():
@@ -73,13 +73,14 @@ def inspect_network():
     return json.loads(result.stdout)[0]
 
 
-def prepare(environment_path):
-    environment_text = environment_path.read_text()
-    subnet_text = environment_value(environment_text, SUBNET_KEY)
+def prepare(environment_path, subnet_text):
+    if not subnet_text:
+        raise FixedAddressError(f'{SUBNET_KEY} is missing from the deploy configuration')
     address = database_address(subnet_text)
     check_existing_network(subnet_text, address, inspect_network())
     temporary = environment_path.with_name(environment_path.name + '.fixed-address')
-    temporary.write_text(with_address(environment_text, address))
+    # 按字节读写:文本方式读会把值里的回车当成换行
+    temporary.write_bytes(with_address(environment_path.read_bytes().decode(), address).encode())
     temporary.chmod(environment_path.stat().st_mode & 0o777)
     temporary.replace(environment_path)
     print(f'fixed-address: {SUBNET_KEY}={subnet_text} -> {ADDRESS_KEY}={address}')
@@ -89,7 +90,7 @@ def main(arguments):
     if len(arguments) != 2 or arguments[0] != 'prepare':
         sys.exit('usage: fixed-address.py prepare <environment file>')
     try:
-        prepare(Path(arguments[1]))
+        prepare(Path(arguments[1]), os.environ.get(SUBNET_KEY, ''))
     except FixedAddressError as error:
         sys.exit(f'fixed-address: {error}')
 

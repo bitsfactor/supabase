@@ -1,6 +1,9 @@
 # 测试专用(us-los2 上一台宿主模拟多台「机器」,容器全是 pt- 前缀):叠在 ../docker-compose.yml 上。
 # 只改名字 / 网络 / 挂载,不发布宿主端口(宿主上有生产服务);其余与生产定义一致。
 # 变量:SBX_M(机器名)、SBX_DB_IP / SBX_HA_IP / SBX_GUARD_IP;ETCD_IP 来自该机的 env。
+# 每台机器的 env 与生产 .env 一样要有 PT_NETWORK_SUBNET 与 PT_DB_ADDRESS(生产编排文件在叠加之前就要取它们的值;
+# 测试机器实际连的是 SBX_DB_IP)。PT_DB_ADDRESS 由生产部署钩子的同一推导写入:
+#   PT_NETWORK_SUBNET=<子网> python3 docker/patroni/service/fixed-address.py prepare <该机 env>
 services:
   tls-init:
     container_name: pt-tls-init-${SBX_M}

@@ -1,7 +1,8 @@
 """库入口测试库组:四台「机器」各跑一份平台标准部署(真 Patroni + 真 etcd + 真 Postgres + 本仓入口镜像,带证书)。
 
 每台机器是一个 docker-in-docker 容器(自己的 dockerd、自己在外层网络上的地址),按平台标准部署的布局装在 /opt/patroni
-(检出的 docker/patroni + .env),先跑部署钩子、再 docker compose up;所以连法与线上相同:入口连本机库走库容器在固定网络上的地址,
+(检出的 docker/patroni + .env),先跑部署钩子、再 docker compose up;.env 的写入与部署钩子的调用都用平台(one)的同一段实现
+(/drill/one_services_deploy.py,由 test_entry_fleet.py 从 one 拷进来);所以连法与线上相同:入口连本机库走库容器在固定网络上的地址,
 连别的机器走登记的「机器地址:5433」(那台的发布端口)。m1-m3 是投票机,m4 不带 etcd。
 在演练容器(rwdrill-runner,挂外层 docker 套接字)里运行:python3 fleet_drill.py up [old]|down|<场景>...;结果以一行 JSON 写到标准输出。
 up old:四台先装旧版(/drill/patroni-old 与 rwdrill-*:old 镜像,没有部署钩子),场景 upgrade 按发布顺序逐台升到新版。
@@ -18,6 +19,10 @@ import threading
 import time
 
 import psycopg2
+
+# 平台写 .env 与跑部署钩子的实现(与线上部署脚本同一段)
+sys.path.insert(0, '/drill')
+import one_services_deploy as platform  # noqa: E402
 
 PREFIX = 'rwdrill'
 NETWORK = f'{PREFIX}-wan'
@@ -37,6 +42,7 @@ STATE = Path(os.environ.get('FLEET_STATE', '/drill/state.json'))
 INSTALL = '/opt/patroni'
 COMPOSE_FILE = f'{INSTALL}/docker/patroni/service/docker-compose.yml'
 SUBNET_FIXED = '10.254.240.0/28'
+MANIFEST = platform.parse_deploy_yaml(Path('/drill/deploy.patroni.yaml').read_text())
 WRITE_PORT = 5000
 READ_PORT = 5001
 DB_PORT = 5433
@@ -64,10 +70,16 @@ def compose(machine, *arguments, timeout_seconds=600, check=True):
                       *arguments, timeout_seconds=timeout_seconds, check=check)
 
 
-def deploy_hook(machine, check=True):
-    """平台部署的 pre_deploy 一步:在安装目录跑部署钩子。"""
-    result = subprocess.run(['docker', 'exec', '-w', INSTALL, machine_name(machine), 'bash', 'docker/patroni/service/pre-deploy.sh'],
-                            capture_output=True, text=True, timeout=120)
+def platform_step(machine, block):
+    """在机器的安装目录里执行平台部署脚本的一段。"""
+    script = f'set -euo pipefail\nINSTALL_DIR={INSTALL}\ncd "$INSTALL_DIR"\numask 077\n{block}'
+    return subprocess.run(['docker', 'exec', '-i', machine_name(machine), 'bash', '-s'], input=script, capture_output=True, text=True,
+                          timeout=120)
+
+
+def deploy_hook(machine, environment, check=True):
+    """平台部署的 pre_deploy 一步:平台跑钩子的那一段(本次部署的配置在钩子的环境里)。"""
+    result = platform_step(machine, platform.render_pre_deploy_block(MANIFEST, environment))
     if check and result.returncode != 0:
         raise RuntimeError(f'{machine}: deploy hook failed: {result.stderr[-1000:]}')
     return result
@@ -109,7 +121,7 @@ def machine_environment(machine, authority, certificate, passwords):
     }
     if machine in VOTERS:
         lines['COMPOSE_PROFILES'] = 'etcd'
-    return ''.join(f'{key}={value}\n' for key, value in lines.items())
+    return lines
 
 
 def start_machine(machine):
@@ -145,7 +157,10 @@ def install_service(machine, version, environment):
 
 
 def write_environment(machine, environment):
-    run('docker', 'exec', '-i', machine_name(machine), 'sh', '-c', f'umask 077 && cat > {INSTALL}/.env', input_bytes=environment.encode())
+    """平台部署写 .env 的那一段。"""
+    result = platform_step(machine, platform.render_env_file_block(environment))
+    if result.returncode != 0:
+        raise RuntimeError(f'{machine}: writing .env failed: {result.stderr[-1000:]}')
 
 
 def read_environment(machine):
@@ -195,7 +210,7 @@ def up(version='test'):
         use_images(machine, version)
         install_service(machine, version, environments[machine])
         if version == 'test':
-            deploy_hook(machine)
+            deploy_hook(machine, environments[machine])
     STATE.write_text(json.dumps({'superuser_password': passwords['PT_SUPERUSER_PASSWORD'],
                                  'rest_password': passwords['PT_REST_PASSWORD'], 'environments': environments}))
     with concurrent.futures.ThreadPoolExecutor(len(VOTERS)) as pool:
@@ -1191,7 +1206,7 @@ def upgrade_step(fleet, machine, environments, monitors):
     use_images(machine, 'test')
     old_database = container_state(machine, 'pt-db')['id']
     begin = now()
-    deploy_hook(machine)
+    deploy_hook(machine, environments[machine])
     output = compose(machine, 'up', '-d', '--no-build', '--remove-orphans')
     up_done = now()
     members = wait_members(list(MACHINES))
@@ -1243,7 +1258,7 @@ def window_report(load, monitors, begin, end, upgraded, skip=()):
 def bypass_case(fleet, machine, environments, extra, description, events):
     """不跑部署钩子、把错误的地址/子网写进 .env 直接 compose up:旧库容器会不会先被停掉。之后按正确步骤恢复。"""
     before = container_state(machine, 'pt-db')
-    write_environment(machine, environments[machine].replace(f'PT_NETWORK_SUBNET={SUBNET_FIXED}\n', '') + extra)
+    write_environment(machine, {**environments[machine], **extra})
     begin = now()
     result = subprocess.run(['docker', 'exec', machine_name(machine), 'docker', 'compose', '--env-file', f'{INSTALL}/.env', '-f',
                              COMPOSE_FILE, '-p', 'patroni', 'up', '-d', '--no-build', '--remove-orphans'],
@@ -1262,7 +1277,7 @@ def bypass_case(fleet, machine, environments, extra, description, events):
         on_machine(machine, 'network', 'rm', 'patroni-fixed', check=False)
     write_environment(machine, environments[machine])
     recovered_from = now()
-    deploy_hook(machine)
+    deploy_hook(machine, environments[machine])
     compose(machine, 'up', '-d', '--no-build', '--remove-orphans')
     wait_members(list(MACHINES))
     report['recovered_ms'] = round((now() - recovered_from) * 1000)
@@ -1282,8 +1297,9 @@ def scenario_upgrade(fleet):
     # 部署钩子拦截:子网配成与本机固定网络不同,钩子报错退出、旧库容器原样在跑
     first = replicas[0]
     before = container_state(first, 'pt-db')
-    install_service(first, 'test', environments[first].replace(f'PT_NETWORK_SUBNET={SUBNET_FIXED}', f'PT_NETWORK_SUBNET={WRONG_SUBNET}'))
-    refused = deploy_hook(first, check=False)
+    wrong = {**environments[first], 'PT_NETWORK_SUBNET': WRONG_SUBNET}
+    install_service(first, 'test', wrong)
+    refused = deploy_hook(first, wrong, check=False)
     result['hook_refusal'] = {'exit': refused.returncode, 'error': refused.stderr.strip().splitlines()[-1:], 'database_before': before,
                               'database_after': container_state(first, 'pt-db')}
 
@@ -1330,9 +1346,9 @@ def scenario_upgrade(fleet):
     new_leader, new_replicas = roles()
     target = 'm4' if 'm4' in new_replicas else new_replicas[-1]
     result['bypass'] = [
-        bypass_case(fleet, target, environments, f'PT_NETWORK_SUBNET={SUBNET_FIXED}\nPT_DB_ADDRESS=10.254.241.14\n',
+        bypass_case(fleet, target, environments, {'PT_NETWORK_SUBNET': SUBNET_FIXED, 'PT_DB_ADDRESS': '10.254.241.14'},
                     'address_outside_subnet', monitors['events'][target]),
-        bypass_case(fleet, target, environments, f'PT_NETWORK_SUBNET={WRONG_SUBNET}\nPT_DB_ADDRESS=10.254.241.14\n',
+        bypass_case(fleet, target, environments, {'PT_NETWORK_SUBNET': WRONG_SUBNET, 'PT_DB_ADDRESS': '10.254.241.14'},
                     'subnet_changed', monitors['events'][target]),
     ]
     PROGRESS.write_text(json.dumps(result, ensure_ascii=False))
