@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,111 @@ def load_module(name, path):
     module = importlib.util.module_from_spec(specification)
     specification.loader.exec_module(module)
     return module
+
+
+def entry_configuration(members, lag='16777216', check_ports=None):
+    """入口模板渲染结果的形状(写口、读口、读口检查三段成员)。members: 成员名 -> 地址:库端口。"""
+    check_ports = check_ports or {}
+    primary = ''.join(f'    server {name} {address} check port {check_ports.get(name, "8008")}\n' for name, address in members.items())
+    read = ''.join(f'    server {name} {address} track read_check_{name}/{name}\n' for name, address in members.items())
+    checks = ''.join(f'backend read_check_{name}\n    tcp-check connect port {address.split(":")[1]} linger\n'
+                     f'    tcp-check send "GET /read-only?lag={lag} HTTP/1.0\\r\\n\\r\\n"\n'
+                     f'    server {name} {address} check port {check_ports.get(name, "8008")} inter 1s\n'
+                     for name, address in members.items())
+    return (f'global\n    maxconn 4800\nlisten pg_primary\n    bind *:5000\n# BEGIN-SERVERS\n{primary}# END-SERVERS\n'
+            f'listen pg_read\n    bind *:5001\n# BEGIN-SERVERS\n{read}# END-SERVERS\n# BEGIN-SERVERS\n{checks}# END-SERVERS\n')
+
+
+# HAProxy 管理套接字与 1 号进程的替身:答 show info(工作进程号)与 show servers state(给定内容);
+# 收到重载信号后工作进程号加一(前 failed_reloads 次不换,模拟新配置起不来);socket_after_reload 时重载后才开套接字。
+FAKE_HAPROXY = r'''
+import os, signal, socket, sys, threading
+path, state_path, failed, late = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4] == '1'
+pid, signals = [100], [0]
+ready = threading.Event()
+def serve():
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(path)
+    listener.listen(8)
+    while True:
+        connection, _ = listener.accept()
+        command = connection.recv(1024).decode().strip()
+        if command == 'show info':
+            connection.sendall(f'Name: HAProxy\nPid: {pid[0]}\n'.encode())
+        elif command == 'show servers state':
+            connection.sendall(open(state_path).read().encode())
+        connection.close()
+def on_reload(*_):
+    signals[0] += 1
+    if signals[0] > failed:
+        pid[0] += 1
+        if late and not ready.is_set():
+            ready.set()
+            threading.Thread(target=serve, daemon=True).start()
+signal.signal(signal.SIGUSR2, on_reload)
+if not late:
+    ready.set()
+    threading.Thread(target=serve, daemon=True).start()
+open(path + '.started', 'w').close()
+while True:
+    signal.pause()
+'''
+
+
+class EntryFixture:
+    """一台入口的文件(目标配置、状态文件、副本)与替身进程;run() 从命令行调用入口脚本。"""
+
+    def __init__(self, running, server_state, failed_reloads=0, socket_after_reload=False):
+        self.directory = Path(tempfile.mkdtemp(prefix='ha', dir='/tmp'))
+        self.destination, self.state, self.running = (self.directory / name for name in ('haproxy.cfg', 'state', 'running.cfg'))
+        self.socket = self.directory / 's.sock'
+        (self.directory / 'servers').write_text(server_state)
+        if running is not None:
+            self.running.write_text(running)
+            self.destination.write_text(running)
+            self.state.write_text('previous state\n')
+        self.arguments = (str(self.socket), str(self.directory / 'servers'), str(failed_reloads), '1' if socket_after_reload else '0')
+
+    def __enter__(self):
+        self.process = subprocess.Popen([sys.executable, '-c', FAKE_HAPROXY, *self.arguments])
+        started = Path(str(self.socket) + '.started')
+        while not started.exists():
+            self.assertAlive()
+        self.initial_files = self.files()
+        return self
+
+    def __exit__(self, *_):
+        self.process.kill()
+        self.process.wait()
+        for path in self.directory.iterdir():
+            path.unlink()
+        self.directory.rmdir()
+
+    def assertAlive(self):
+        if self.process.poll() is not None:
+            raise RuntimeError('fake haproxy exited')
+
+    def files(self):
+        """入口脚本自己写的文件(目标配置由 confd 写,不在内)。"""
+        return {path.name: path.read_text() for path in (self.state, self.running) if path.exists()}
+
+    def run(self, configuration, reload=True):
+        self.destination.write_text(configuration)
+        return subprocess.run([sys.executable, str(PATRONI / 'ha-startup-state.py'), str(self.destination),
+                               *(['--reload'] if reload else []), '--state', str(self.state), '--running', str(self.running),
+                               '--socket', str(self.socket), '--master-pid', str(self.process.pid), '--reload-timeout-ms', '300'],
+                              capture_output=True, text=True, timeout=10)
+
+    def pid(self):
+        if not self.socket.exists():
+            return None
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.connect(str(self.socket))
+            connection.sendall(b'show info\n')
+            return connection.recv(1024).decode().split('Pid: ')[1].split()[0]
+
+    def state_rows(self):
+        return [line.split() for line in self.state.read_text().splitlines()[2:]]
 
 
 class PatroniTests(unittest.TestCase):
@@ -44,7 +150,7 @@ class PatroniTests(unittest.TestCase):
 
     def test_full_configuration_round_trips_yaml_password_values(self):
         renderer = load_module('patroni_full_render', PATRONI / 'render.py')
-        values = {'PT_NAME':'fixture', 'PT_HOST':'192.0.2.1', 'PT_PG_PORT':'5433', 'PT_REST_PORT':'8008',
+        values = {'PT_NAME':'fixture', 'PT_HOST':'192.0.2.1', 'PT_PG_PORT':'5433', 'PT_REST_PORT':'8008', 'PT_PG_LISTEN_PORT':'5432', 'PT_REST_LISTEN_PORT':'8008',
                   'PT_ETCD_HOSTS':'192.0.2.2:2379', 'PT_REST_PASSWORD':'fixture', 'PT_SUPERUSER_PASSWORD':'fixture',
                   'PT_REPL_PASSWORD':'fixture', 'PT_MAX_CONNECTIONS':'100', 'PT_MAX_WAL_SENDERS':'10',
                   'PT_MAX_REPLICATION_SLOTS':'10', 'PT_MAX_WORKER_PROCESSES':'8', 'PT_MAX_LOCKS_PER_TRANSACTION':'64',
@@ -101,59 +207,133 @@ class PatroniTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertRegex(result.stderr, '|'.join(names))
 
-    def test_entry_reload_only_for_new_or_changed_members(self):
-        entry = load_module('entry_startup_state_reload', PATRONI / 'ha-startup-state.py')
-
-        def configuration(members, lag='16777216'):
-            primary = ''.join(f'    server {name} {address} check port 8008\n' for name, address in members.items())
-            read = ''.join(f'    server {name} {address} track read_check_{name}/{name}\n' for name, address in members.items())
-            checks = ''.join(f'backend read_check_{name}\n    tcp-check connect port {address.split(":")[1]} linger\n'
-                             f'    tcp-check send "GET /read-only?lag={lag} HTTP/1.0\\r\\n\\r\\n"\n'
-                             f'    server {name} {address} check port 8008 inter 1s\n' for name, address in members.items())
-            return (f'global\n    maxconn 4800\nlisten pg_primary\n    bind *:5000\n# BEGIN-SERVERS\n{primary}# END-SERVERS\n'
-                    f'listen pg_read\n    bind *:5001\n# BEGIN-SERVERS\n{read}# END-SERVERS\n# BEGIN-SERVERS\n{checks}# END-SERVERS\n')
-
-        running = configuration({'m1': '10.254.240.14:5432', 'm2': '192.0.2.2:5433', 'm3': '192.0.2.3:5433'})
+    def test_entry_reload_from_the_command_line(self):
+        """入口脚本经命令行与管理套接字的替身(同一进程兼作 1 号进程:收到重载信号后换工作进程号)验证:
+        不重载时不写任何文件、不发信号;重载时沿用已知状态、确认换到新工作进程后才写副本。"""
+        running = entry_configuration({'m1': '10.254.240.14:5432', 'm2': '192.0.2.2:5433', 'm3': '192.0.2.3:5433'})
+        # 运行中:m1 写口在线、m2 写口下线、m3 写口在线;读口检查只给出 m1 在线
+        server_state = ('1\n# be_id be_name ...\n'
+                        '3 pg_primary 1 m1 10.254.240.14 2 0 1 1 120 15 3 4 6 0 0 0 - 5432 - 0 8008 - - 0\n'
+                        '3 pg_primary 2 m2 192.0.2.2 0 0 1 1 7 15 1 0 6 0 0 0 - 5433 - 0 8008 - - 0\n'
+                        '3 pg_primary 3 m3 192.0.2.3 2 0 1 1 9 15 3 4 6 0 0 0 - 5433 - 0 8008 - - 0\n'
+                        '5 read_check_m1 1 m1 10.254.240.14 2 0 1 1 30 15 3 4 6 0 0 0 - 5432 - 0 8008 - - 0\n')
+        both = {'m1': '10.254.240.14:5432', 'm2': '192.0.2.2:5433'}
         cases = [
-            ('identical', {'m1': '10.254.240.14:5432', 'm2': '192.0.2.2:5433', 'm3': '192.0.2.3:5433'}, '16777216', False),
-            ('member_missing', {'m1': '10.254.240.14:5432', 'm3': '192.0.2.3:5433'}, '16777216', False),
-            ('all_others_missing', {'m1': '10.254.240.14:5432'}, '16777216', False),
-            ('member_added', {'m1': '10.254.240.14:5432', 'm2': '192.0.2.2:5433', 'm3': '192.0.2.3:5433',
-                              'm4': '192.0.2.4:5433'}, '16777216', True),
-            ('one_missing_one_added', {'m1': '10.254.240.14:5432', 'm2': '192.0.2.2:5433', 'm4': '192.0.2.4:5433'},
-             '16777216', True),
-            ('address_changed', {'m1': '10.254.240.14:5432', 'm2': '192.0.2.9:5433', 'm3': '192.0.2.3:5433'}, '16777216', True),
-            ('parameter_changed', {'m1': '10.254.240.14:5432', 'm2': '192.0.2.2:5433', 'm3': '192.0.2.3:5433'}, '33554432', True),
+            # (用例, 新配置, 是否重载, 重载后在线的写口成员, 从下线起步的写口成员)
+            ('identical', running, False, None, None),
+            ('member_missing', entry_configuration({'m1': '10.254.240.14:5432', 'm3': '192.0.2.3:5433'}), False, None, None),
+            ('all_others_missing', entry_configuration({'m1': '10.254.240.14:5432'}), False, None, None),
+            ('member_added', entry_configuration({**both, 'm3': '192.0.2.3:5433', 'm4': '192.0.2.4:5433'}), True, {'m1', 'm3'},
+             {'m4'}),
+            ('one_missing_one_added', entry_configuration({**both, 'm4': '192.0.2.4:5433'}), True, {'m1'}, {'m4'}),
+            ('address_changed', entry_configuration({**both, 'm3': '192.0.2.9:5433'}), True, {'m1'}, {'m3'}),
+            ('check_port_changed', entry_configuration({**both, 'm3': '192.0.2.3:5433'}, check_ports={'m3': '8009'}), True, {'m1'},
+             {'m3'}),
+            ('parameter_changed', entry_configuration({**both, 'm3': '192.0.2.3:5433'}, lag='33554432'), True, {'m1', 'm3'}, set()),
+            ('global_changed', running.replace('maxconn 4800', 'maxconn 5000'), True, {'m1', 'm3'}, set()),
         ]
-        for name, members, lag, expected in cases:
-            with self.subTest(case=name):
-                self.assertIs(entry.needs_reload(running, configuration(members, lag)), expected)
-        self.assertTrue(entry.needs_reload(running, running.replace('maxconn 4800', 'maxconn 5000')))
+        for name, configuration, reloads, online, fresh in cases:
+            with self.subTest(case=name), EntryFixture(running, server_state) as fixture:
+                result = fixture.run(configuration)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if not reloads:
+                    self.assertIn('not reloading', result.stderr)
+                    self.assertEqual(fixture.pid(), '100')
+                    self.assertEqual(fixture.files(), fixture.initial_files)
+                    continue
+                self.assertEqual(fixture.pid(), '101')
+                self.assertIn('the running backend states', result.stderr)
+                self.assertEqual(fixture.running.read_text(), configuration)
+                self.assertEqual({row[3] for row in fixture.state_rows() if row[1] == 'pg_primary' and row[5] == '2'}, online)
+                # 新出现或地址、检查端口变了的后端从下线起步:健康计数零、检查启用;其余沿用运行中的状态行
+                for row in fixture.state_rows():
+                    if row[1] == 'pg_primary' and row[3] in fresh:
+                        self.assertEqual(row[5:15], ['0', '0', '1', '1', '0', '1', '0', '0', '6', '0'])
+                    elif row[1] == 'pg_primary':
+                        self.assertIn(' '.join(row), server_state)
 
-    def test_entry_reload_keeps_known_backend_states(self):
-        entry = load_module('entry_startup_state_carry', PATRONI / 'ha-startup-state.py')
-        configuration = ('listen pg_primary\n    server m1 10.254.240.14:5432 check port 8008\n'
-                         '    server m2 192.0.2.2:5433 check port 8008\n    server m4 192.0.2.4:5433 check port 8008\n'
-                         'listen pg_read\n    server m1 10.254.240.14:5432 track read_check_m1/m1\n'
-                         'backend read_check_m1\n    server m1 10.254.240.14:5432 check port 8008\n')
-        # 运行中:m1 写口在线、m2 写口下线、m3 已从登记消失;m2 的地址在新配置里没变,m1 读口检查在线
-        running = entry.running_rows(
-            '1\n# be_id be_name ...\n'
-            '3 pg_primary 1 m1 10.254.240.14 2 0 1 1 120 15 3 4 6 0 0 0 - 5432 - 0 8008 - - 0\n'
-            '3 pg_primary 2 m2 192.0.2.2 0 0 1 1 7 15 1 0 6 0 0 0 - 5433 - 0 8008 - - 0\n'
-            '3 pg_primary 3 m3 192.0.2.3 2 0 1 1 9 15 3 4 6 0 0 0 - 5433 - 0 8008 - - 0\n'
-            '5 read_check_m1 1 m1 10.254.240.14 2 0 1 1 30 15 3 4 6 0 0 0 - 5432 - 0 8008 - - 0\n')
-        rows = {tuple(row.split()[1:4:2]): row.split() for row in entry.render_state(configuration, running).splitlines()[2:]}
-        self.assertEqual(sorted(rows), [('pg_primary', 'm1'), ('pg_primary', 'm2'), ('pg_primary', 'm4'), ('read_check_m1', 'm1')])
-        self.assertEqual(rows[('pg_primary', 'm1')][5], '2')
-        self.assertEqual(rows[('read_check_m1', 'm1')][5], '2')
-        self.assertEqual(rows[('pg_primary', 'm2')][5], '0')
-        # 新出现的成员从下线起步;地址变了的同名成员也一样
-        self.assertEqual(rows[('pg_primary', 'm4')][5:15], ['0', '0', '1', '1', '0', '1', '0', '0', '6', '0'])
-        moved = entry.render_state(configuration.replace('10.254.240.14:5432', '10.254.240.13:5432'), running)
-        self.assertTrue(all(row.split()[5] == '0' for row in moved.splitlines()[2:] if row.split()[3] == 'm1'))
-        # 首次启动(没有运行状态)全部下线起步
-        self.assertTrue(all(row.split()[5] == '0' for row in entry.render_state(configuration).splitlines()[2:]))
+    def test_entry_first_render_after_startup(self):
+        """起步配置(没有成员)写状态文件与副本;第一次渲染出成员时重载,成员全部从下线起步。"""
+        startup = entry_configuration({}).replace('# BEGIN-SERVERS\n# END-SERVERS\n', '')
+        rendered = entry_configuration({'m1': '10.254.240.14:5432', 'm2': '192.0.2.2:5433'})
+        with EntryFixture(None, '1\n# be_id\n') as fixture:
+            started = fixture.run(startup, reload=False)
+            self.assertEqual(started.returncode, 0, started.stderr)
+            self.assertEqual(fixture.running.read_text(), startup)
+            self.assertEqual(fixture.state_rows(), [])
+            self.assertEqual(fixture.pid(), '100')
+            result = fixture.run(rendered)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(fixture.pid(), '101')
+            self.assertEqual(fixture.running.read_text(), rendered)
+            self.assertEqual(sorted((row[1], row[3], row[5]) for row in fixture.state_rows()),
+                             [('pg_primary', 'm1', '0'), ('pg_primary', 'm2', '0'),
+                              ('read_check_m1', 'm1', '0'), ('read_check_m2', 'm2', '0')])
+
+    def test_entry_reload_without_running_state_starts_every_backend_down(self):
+        """取不到运行状态(管理套接字不在)时全部下线起步并记日志;新工作进程开出套接字即确认重载。"""
+        running = entry_configuration({'m1': '10.254.240.14:5432'})
+        added = entry_configuration({'m1': '10.254.240.14:5432', 'm2': '192.0.2.2:5433'})
+        with EntryFixture(running, '1\n# be_id\n', socket_after_reload=True) as fixture:
+            result = fixture.run(added)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('running server state unavailable', result.stderr)
+            self.assertEqual({row[5] for row in fixture.state_rows()}, {'0'})
+            self.assertEqual(fixture.running.read_text(), added)
+
+    def test_entry_reload_failure_keeps_the_running_copy_and_retries(self):
+        """重载信号发出后工作进程没换:副本不变、目标文件换回运行中的配置、退出码非零并记日志;下一次渲染再重载成功。"""
+        running = entry_configuration({'m1': '10.254.240.14:5432'})
+        added = entry_configuration({'m1': '10.254.240.14:5432', 'm2': '192.0.2.2:5433'})
+        with EntryFixture(running, '1\n# be_id\n', failed_reloads=1) as fixture:
+            failed = fixture.run(added)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn('reload not confirmed', failed.stderr)
+            self.assertEqual(fixture.pid(), '100')
+            self.assertEqual(fixture.running.read_text(), running)
+            self.assertEqual(fixture.destination.read_text(), running)
+            retried = fixture.run(added)
+            self.assertEqual(retried.returncode, 0, retried.stderr)
+            self.assertEqual(fixture.pid(), '101')
+            self.assertEqual(fixture.running.read_text(), added)
+
+    def test_deploy_hook_derives_the_database_address_before_any_container_is_touched(self):
+        """部署钩子:库容器固定地址 = 子网最后一个可用地址,写进 .env;本机已有的固定网络子网不同、地址被别的容器占着、
+        子网不合法或太小时报错退出,.env 不动(编排文件不会被执行)。docker 命令用替身。"""
+        def network(subnet, holders):
+            return json.dumps([{'Name': 'patroni-fixed', 'IPAM': {'Config': [{'Subnet': subnet, 'Gateway': '10.254.240.1'}]},
+                                'Containers': {str(index): {'Name': name, 'IPv4Address': f'{address}/28'}
+                                               for index, (name, address) in enumerate(holders.items())}}])
+        cases = [
+            ('no_network', '10.254.240.0/28', None, '10.254.240.14'),
+            ('same_network_database_holds_it', '10.254.240.0/28', network('10.254.240.0/28', {'pt-db': '10.254.240.14',
+                                                                                                'pt-ha': '10.254.240.3'}), '10.254.240.14'),
+            ('other_subnet_size', '10.254.241.0/27', None, '10.254.241.30'),
+            ('existing_network_differs', '10.254.241.0/28', network('10.254.240.0/28', {}), None),
+            ('address_held_by_another_container', '10.254.240.0/28', network('10.254.240.0/28', {'pt-ha': '10.254.240.14'}), None),
+            ('not_a_subnet', '10.254.240.5/28', None, None),
+            ('too_small', '10.254.240.0/30', None, None),
+        ]
+        for name, subnet, inspected, expected in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / 'docker').symlink_to(Path(__file__).with_name('fake-docker.sh'))
+                if inspected:
+                    (root / 'network.json').write_text(inspected)
+                environment_file = root / '.env'
+                original = f'PT_NAME=fixture\nPT_DB_ADDRESS=192.0.2.99\nPT_NETWORK_SUBNET={subnet}\n'
+                environment_file.write_text(original)
+                result = subprocess.run([sys.executable, str(PATRONI / 'service/fixed-address.py'), 'prepare', str(environment_file)],
+                                        env={'PATH': f'{root}:{os.environ["PATH"]}', 'FAKE_NETWORK': str(root / 'network.json')},
+                                        capture_output=True, text=True, timeout=10)
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('fixed-address:', result.stderr)
+                    self.assertEqual(environment_file.read_text(), original)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(environment_file.read_text(),
+                                     f'PT_NAME=fixture\nPT_NETWORK_SUBNET={subnet}\nPT_DB_ADDRESS={expected}\n')
 
     def test_service_configuration_isolates_rehearsal_with_unchanged_defaults(self):
         manifest = yaml.safe_load((ROOT / '.deploy.patroni.yaml').read_text())
@@ -165,7 +345,7 @@ class PatroniTests(unittest.TestCase):
         self.assertEqual(fields['PT_MIGRATION_SLOTS']['default'], '')
         network = yaml.safe_load((PATRONI / 'service/docker-compose.yml').read_text())['networks']['default']
         self.assertEqual(network['name'], 'patroni-fixed')
-        self.assertEqual(network['ipam']['config'], [{'subnet': '${PT_NETWORK_SUBNET:-10.254.240.0/28}'}])
+        self.assertEqual(network['ipam']['config'], [{'subnet': '${PT_NETWORK_SUBNET:?set in .deploy.patroni.yaml}'}])
         compose = (PATRONI / 'service/docker-compose.yml').read_text()
         self.assertIn('--initial-cluster-state=${ETCD_INITIAL_CLUSTER_STATE:-new}', compose)
         for name, reference in [('PT_SUPERUSER_PASSWORD', 'system_config:supabase_postgres.password')]:
@@ -179,7 +359,7 @@ class PatroniTests(unittest.TestCase):
     def test_render(self):
         environment = {
             'PT_NAME': 'fixture', 'PT_HOST': '192.0.2.1',
-            'PT_PG_PORT': '5433', 'PT_REST_PORT': '8008',
+            'PT_PG_PORT': '5433', 'PT_REST_PORT': '8008', 'PT_PG_LISTEN_PORT': '5432', 'PT_REST_LISTEN_PORT': '8008',
             'PT_ETCD_HOSTS': '192.0.2.2:2379',
             'PT_REST_PASSWORD': 'fixture-auth-18-safe', 'PT_SUPERUSER_PASSWORD': 'fixture-auth-18-safe',
             'PT_REPL_PASSWORD': 'fixture-auth-18-safe', 'PT_MAX_CONNECTIONS': '100',

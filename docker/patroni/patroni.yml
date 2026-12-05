@@ -7,7 +7,7 @@ name: "$PT_NAME"
 # REST 口:TLS + 必须出示同一 CA 签发的客户端证书(verify_client: required),写类请求(切换 / 改配置)另需口令。
 # 证书由 tls/gen-certs.sh 生成,挂在 /tls,入口脚本拷到 /etc/patroni/tls。
 restapi:
-  listen: 0.0.0.0:8008
+  listen: 0.0.0.0:$PT_REST_LISTEN_PORT
   connect_address: "$PT_HOST:$PT_REST_PORT"
   certfile: /etc/patroni/tls/node.crt
   keyfile: /etc/patroni/tls/node.key
@@ -97,7 +97,7 @@ bootstrap:
 
 
 postgresql:
-  listen: 0.0.0.0:5432
+  listen: 0.0.0.0:$PT_PG_LISTEN_PORT
   connect_address: "$PT_HOST:$PT_PG_PORT"
   data_dir: /var/lib/postgresql/data
   # 沿用 supabase 自带的 postgresql.conf(supautils / pg_cron / pg_net 等预加载全在里面)。

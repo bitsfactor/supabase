@@ -4,12 +4,15 @@
 需要本机 docker(能跑特权容器)与外网(首次构建要装 Patroni、下载 confd),全部场景约二十分钟,默认跳过;运行:
 PATRONI_FLEET_DRILL=1 python3 -m unittest -v scripts.tests.test_entry_fleet
 只想跑部分场景:PATRONI_FLEET_SCENARIOS=primary_process_dead,local_replica。
+旧版升新版:PATRONI_FLEET_FROM_REVISION=<线上现版本的提交> —— 四台先跑那个提交的 docker/patroni(镜像同样由它构建),
+先跑场景 upgrade(按进度稿 §4 的顺序逐台升到当前工作区版本),再跑其余场景。
 建的对象全部以 rwdrill- 开头(镜像、容器、卷、网络),开始前与结束后按精确名字删除,不动其它 docker 对象;拉取的公共镜像保留。
 """
 import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -17,6 +20,8 @@ PATRONI = ROOT / 'docker/patroni'
 DRILL = Path(__file__).with_name('fleet_drill.py')
 RUNNER = 'rwdrill-runner'
 IMAGES = {'rwdrill-patroni:test': ('Dockerfile', PATRONI), 'rwdrill-haproxy:test': ('Dockerfile.haproxy', PATRONI)}
+FROM_REVISION = os.environ.get('PATRONI_FLEET_FROM_REVISION', '')
+OLD_IMAGES = {'rwdrill-patroni:old': 'Dockerfile', 'rwdrill-haproxy:old': 'Dockerfile.haproxy'}
 RUNNER_IMAGE = 'rwdrill-runner:test'
 PULLED = ('quay.io/coreos/etcd:v3.5.17', 'docker:29-dind')
 SCENARIOS = os.environ.get('PATRONI_FLEET_SCENARIOS', 'probe_logging,primary_process_dead,local_replica,members_change,'
@@ -41,7 +46,7 @@ def remove_everything():
     if subprocess.run(['docker', 'inspect', RUNNER], capture_output=True).returncode == 0:
         subprocess.run(['docker', 'exec', RUNNER, 'python3', '/drill/fleet_drill.py', 'down'], capture_output=True, timeout=600)
     subprocess.run(['docker', 'rm', '-f', RUNNER], capture_output=True)
-    subprocess.run(['docker', 'rmi', RUNNER_IMAGE, *IMAGES], capture_output=True)
+    subprocess.run(['docker', 'rmi', RUNNER_IMAGE, *IMAGES, *OLD_IMAGES], capture_output=True)
 
 
 @unittest.skipUnless(os.environ.get('PATRONI_FLEET_DRILL') == '1', '需要本机 docker 的测试库组验收,设 PATRONI_FLEET_DRILL=1 运行')
@@ -61,8 +66,25 @@ class EntryFleetTests(unittest.TestCase):
         docker('exec', RUNNER, 'mkdir', '-p', '/drill')
         docker('cp', str(PATRONI), f'{RUNNER}:/drill/patroni')
         docker('cp', str(DRILL), f'{RUNNER}:/drill/fleet_drill.py')
-        drill('up', timeout_seconds=1800)
-        cls.results = json.loads(drill(*SCENARIOS.split(',')).strip().splitlines()[-1])
+        scenarios = SCENARIOS.split(',')
+        if FROM_REVISION:
+            with tempfile.TemporaryDirectory() as directory:
+                archive = subprocess.run(['git', '-C', str(ROOT), 'archive', FROM_REVISION, 'docker/patroni'], capture_output=True, check=True).stdout
+                subprocess.run(['tar', '-x', '-C', directory], input=archive, check=True)
+                old = Path(directory) / 'docker/patroni'
+                for tag, dockerfile in OLD_IMAGES.items():
+                    docker('build', '-t', tag, '-f', str(old / dockerfile), str(old), timeout_seconds=1800)
+                docker('cp', str(old), f'{RUNNER}:/drill/patroni-old')
+            drill('up', 'old', timeout_seconds=1800)
+            scenarios = ['upgrade', *scenarios]
+        else:
+            drill('up', timeout_seconds=1800)
+        try:
+            cls.results = json.loads(drill(*scenarios).strip().splitlines()[-1])
+        except RuntimeError:
+            progress = subprocess.run(['docker', 'exec', RUNNER, 'cat', '/drill/upgrade-progress.json'], capture_output=True, text=True)
+            print('upgrade progress before the failure', progress.stdout)
+            raise
         print(json.dumps(cls.results, ensure_ascii=False))
 
     @classmethod
@@ -73,6 +95,32 @@ class EntryFleetTests(unittest.TestCase):
         if name not in self.results:
             self.skipTest(f'{name} 未在 PATRONI_FLEET_SCENARIOS 里')
         return self.results[name]
+
+    def test_upgrade_from_running_version(self):
+        """旧版升新版(进度稿 §4):部署钩子在动容器之前拦住错误子网;每台库容器重建后在成员登记有效期(30 秒)内重新登记、
+        登记不中断,复制追平;升级原主库那台时其它入口(已是新版)0 次重载;切主不引起任何入口重载;
+        升级后本机入口的连接来源是入口容器地址,在加固后的连接名单下放行;新版库容器停库按编排文件的停止等待时间、正常关完。
+        旧库容器的停止等待时间由旧版编排文件决定(docker 默认 10 秒),它关没关完只报数、不作判据。"""
+        result = self.scenario('upgrade')
+        print('upgrade', json.dumps(result, ensure_ascii=False))
+        refusal = result['hook_refusal']
+        self.assertNotEqual(refusal['exit'], 0, refusal)
+        self.assertEqual(refusal['database_after'], refusal['database_before'])
+        self.assertEqual(refusal['database_after']['status'], 'running')
+        upgrades = [step for step in result['steps'] if step['machine'] != 'switchover']
+        for step in upgrades:
+            with self.subTest(machine=step['machine']):
+                self.assertTrue(step['registered_within_ttl'], {key: step[key] for key in ('stopped_to_registered_ms', 'member_unregistered_after_stop_ms')})
+                self.assertIsNotNone(step['stopped_to_caught_up_ms'])
+        self.assertEqual({machine: changes for machine, changes in upgrades[-1]['entry_reloads_ms'].items() if changes}, {})
+        switchover = next(step for step in result['steps'] if step['machine'] == 'switchover')
+        self.assertTrue(switchover['command_ok'])
+        self.assertEqual({machine: changes for machine, changes in switchover['entry_reloads_ms'].items() if changes}, {})
+        for machine, row in result['new_local_entry'].items():
+            with self.subTest(machine=machine, kind='source'):
+                self.assertEqual((row['member'], row['source']), (machine, row['entry_container']))
+        self.assertEqual((result['primary_container_stop']['stop_timeout'], result['primary_container_stop']['exit_code']), ('120', '0'),
+                         result['primary_container_stop'])
 
     def test_primary_process_dead_moves_reads_off_the_primary_machine(self):
         """只杀主库的数据库进程(选主组件仍持有主身份):主库那台的读口 5 秒内退到别的从库。"""
@@ -174,8 +222,8 @@ class EntryFleetTests(unittest.TestCase):
         """计划切主 20 次:非旧主机器读口 0 失败,旧主机器的失败只在切换后 5 秒内;写入不落从库;从库上没有没标「读」的客户连接。"""
         cycles = self.scenario('switchovers')['cycles']
         self.assert_switch_cycles(cycles, 5000)
-        # 写口新连接的失败(每 100 毫秒一次,失败次数约等于失败时长):旧主机器与其余机器同量级,
-        # 本机成员经库容器地址,旧主停库时连接立刻被拒、换一台重试,不再多失败约 3 秒
+        # 写口新连接每 100 毫秒一次,失败次数约等于失败时长。判据:旧主机器每次切换的失败次数不超过其余机器的最大值加 5
+        # (旧主机器的本机成员走库容器地址,停库时连接立刻被拒、换一台重试,与其余机器同量级)。
         failures = {'old': [], 'others': []}
         for cycle in cycles:
             for machine, row in cycle['write_new'].items():

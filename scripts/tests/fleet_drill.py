@@ -1,9 +1,10 @@
 """库入口测试库组:四台「机器」各跑一份平台标准部署(真 Patroni + 真 etcd + 真 Postgres + 本仓入口镜像,带证书)。
 
-每台机器是一个 docker-in-docker 容器(自己的 dockerd、自己在外层网络上的地址),里面原样跑 service/docker-compose.yml;
-所以连法与线上相同:入口连本机库走库容器在固定网络上的地址,连别的机器走登记的「机器地址:5433」(那台的发布端口)。
-m1-m3 是投票机,m4 不带 etcd。
-在演练容器(rwdrill-runner,挂外层 docker 套接字)里运行:python3 fleet_drill.py up|down|<场景>...;结果以一行 JSON 写到标准输出。
+每台机器是一个 docker-in-docker 容器(自己的 dockerd、自己在外层网络上的地址),按平台标准部署的布局装在 /opt/patroni
+(检出的 docker/patroni + .env),先跑部署钩子、再 docker compose up;所以连法与线上相同:入口连本机库走库容器在固定网络上的地址,
+连别的机器走登记的「机器地址:5433」(那台的发布端口)。m1-m3 是投票机,m4 不带 etcd。
+在演练容器(rwdrill-runner,挂外层 docker 套接字)里运行:python3 fleet_drill.py up [old]|down|<场景>...;结果以一行 JSON 写到标准输出。
+up old:四台先装旧版(/drill/patroni-old 与 rwdrill-*:old 镜像,没有部署钩子),场景 upgrade 按发布顺序逐台升到新版。
 所有对象名带 rwdrill- 前缀,只按精确名字删除;口令与证书现场生成,不碰任何线上密钥。
 """
 import concurrent.futures
@@ -23,16 +24,19 @@ NETWORK = f'{PREFIX}-wan'
 SUBNET = '10.231.0.0/24'
 MACHINES = {'m1': '10.231.0.11', 'm2': '10.231.0.12', 'm3': '10.231.0.13', 'm4': '10.231.0.14'}
 VOTERS = ('m1', 'm2', 'm3')
-DIND_IMAGE = 'docker:29-dind'
+# 机器镜像 = 演练容器镜像(docker-in-docker + python3,部署钩子在宿主上跑 python3,与线上机器相同)
+DIND_IMAGE = 'rwdrill-runner:test'
 RUNNER = f'{PREFIX}-runner'
 RUNNER_ADDRESS = '10.231.0.100'
-# 外层镜像名 -> 机器里的名字(与编排文件一致,所以编排文件原样使用、不构建)
-INNER_IMAGES = {'rwdrill-patroni:test': 'one-patroni:15.8.1.085-p4.1.1',
-                'rwdrill-haproxy:test': 'one-patroni-haproxy:2.8',
-                'quay.io/coreos/etcd:v3.5.17': 'quay.io/coreos/etcd:v3.5.17'}
-SOURCE = Path(os.environ.get('FLEET_PATRONI_SOURCE', '/drill/patroni'))
+# 版本 -> (外层镜像名 -> 机器里的名字,与编排文件一致,所以编排文件原样使用、不构建;换版本 = 重新打这两个名字)
+INNER_IMAGES = {version: {f'rwdrill-patroni:{version}': 'one-patroni:15.8.1.085-p4.1.1',
+                          f'rwdrill-haproxy:{version}': 'one-patroni-haproxy:2.8'} for version in ('test', 'old')}
+ETCD_IMAGE = 'quay.io/coreos/etcd:v3.5.17'
+SOURCES = {'test': Path('/drill/patroni'), 'old': Path('/drill/patroni-old')}
 STATE = Path(os.environ.get('FLEET_STATE', '/drill/state.json'))
-SERVICE = '/srv/patroni/service'
+INSTALL = '/opt/patroni'
+COMPOSE_FILE = f'{INSTALL}/docker/patroni/service/docker-compose.yml'
+SUBNET_FIXED = '10.254.240.0/28'
 WRITE_PORT = 5000
 READ_PORT = 5001
 DB_PORT = 5433
@@ -54,9 +58,19 @@ def on_machine(machine, *arguments, timeout_seconds=120, check=True):
     return run('docker', 'exec', machine_name(machine), 'docker', *arguments, timeout_seconds=timeout_seconds, check=check)
 
 
-def compose(machine, *arguments, timeout_seconds=600):
-    return on_machine(machine, 'compose', '--project-directory', SERVICE, '-f', f'{SERVICE}/docker-compose.yml',
-                      *arguments, timeout_seconds=timeout_seconds)
+def compose(machine, *arguments, timeout_seconds=600, check=True):
+    """与平台部署相同的调用:安装目录的 .env、编排文件、项目名 patroni。"""
+    return on_machine(machine, 'compose', '--env-file', f'{INSTALL}/.env', '-f', COMPOSE_FILE, '-p', 'patroni',
+                      *arguments, timeout_seconds=timeout_seconds, check=check)
+
+
+def deploy_hook(machine, check=True):
+    """平台部署的 pre_deploy 一步:在安装目录跑部署钩子。"""
+    result = subprocess.run(['docker', 'exec', '-w', INSTALL, machine_name(machine), 'bash', 'docker/patroni/service/pre-deploy.sh'],
+                            capture_output=True, text=True, timeout=120)
+    if check and result.returncode != 0:
+        raise RuntimeError(f'{machine}: deploy hook failed: {result.stderr[-1000:]}')
+    return result
 
 
 def load_state():
@@ -65,7 +79,7 @@ def load_state():
 
 def generate_certificates():
     output = subprocess.run(
-        ['bash', str(SOURCE / 'tls/gen-certs.sh')], capture_output=True, text=True, check=True, timeout=60,
+        ['bash', str(SOURCES['test'] / 'tls/gen-certs.sh')], capture_output=True, text=True, check=True, timeout=60,
         env={**os.environ, 'MACHINES': ' '.join(f'{name}={address}' for name, address in MACHINES.items())}).stdout
     certificates, machine = {}, None
     for line in output.splitlines():
@@ -91,7 +105,7 @@ def machine_environment(machine, authority, certificate, passwords):
         'PT_ETCD_HOSTS': ','.join(f'{MACHINES[name]}:2379' for name in VOTERS),
         'ETCD_NAME': machine, 'ETCD_IP': MACHINES[machine], 'ETCD_INITIAL_CLUSTER': voters,
         'TLS_CA_B64': authority, 'TLS_CRT_B64': certificate['TLS_CRT_B64'], 'TLS_KEY_B64': certificate['TLS_KEY_B64'],
-        **passwords,
+        'PT_NETWORK_SUBNET': SUBNET_FIXED, **passwords,
     }
     if machine in VOTERS:
         lines['COMPOSE_PROFILES'] = 'etcd'
@@ -114,16 +128,28 @@ def load_images(machine, archive):
     with open(archive, 'rb') as handle:
         subprocess.run(['docker', 'exec', '-i', machine_name(machine), 'docker', 'load'], stdin=handle,
                        check=True, capture_output=True, timeout=1800)
-    for outer, inner in INNER_IMAGES.items():
-        if outer != inner:
-            on_machine(machine, 'tag', outer, inner)
 
 
-def install_service(machine, environment):
+def use_images(machine, version):
+    """机器里编排文件用的镜像名指向这个版本(相当于平台部署的构建一步;在跑的容器不受影响)。"""
+    for outer, inner in INNER_IMAGES[version].items():
+        on_machine(machine, 'tag', outer, inner)
+
+
+def install_service(machine, version, environment):
+    """检出这个版本的 docker/patroni 到安装目录并写 .env(平台部署每次都重写 .env)。"""
     name = machine_name(machine)
-    run('docker', 'exec', name, 'mkdir', '-p', '/srv')
-    run('docker', 'cp', str(SOURCE), f'{name}:/srv/patroni')
-    run('docker', 'exec', '-i', name, 'sh', '-c', f'cat > {SERVICE}/.env', input_bytes=environment.encode())
+    run('docker', 'exec', name, 'sh', '-c', f'rm -rf {INSTALL}/docker && mkdir -p {INSTALL}/docker')
+    run('docker', 'cp', str(SOURCES[version]), f'{name}:{INSTALL}/docker/patroni')
+    write_environment(machine, environment)
+
+
+def write_environment(machine, environment):
+    run('docker', 'exec', '-i', machine_name(machine), 'sh', '-c', f'umask 077 && cat > {INSTALL}/.env', input_bytes=environment.encode())
+
+
+def read_environment(machine):
+    return run('docker', 'exec', machine_name(machine), 'cat', f'{INSTALL}/.env')
 
 
 def patroni_members(machine):
@@ -150,23 +176,28 @@ def wait_members(expected, timeout_seconds=600):
     raise RuntimeError(f'members not ready: {members}')
 
 
-def up():
+def up(version='test'):
     run('docker', 'network', 'create', '--subnet', SUBNET, NETWORK)
     # 演练客户端所在的容器也接到这张网上(客户端从这里连各机器的写口、读口与库端口)
     run('docker', 'network', 'connect', '--ip', RUNNER_ADDRESS, NETWORK, RUNNER)
     with concurrent.futures.ThreadPoolExecutor(len(MACHINES)) as pool:
         list(pool.map(start_machine, MACHINES))
     archive = '/tmp/rwdrill-images.tar'
-    run('docker', 'save', '-o', archive, *INNER_IMAGES, timeout_seconds=1800)
+    versions = ('test', 'old') if version == 'old' else ('test',)
+    run('docker', 'save', '-o', archive, ETCD_IMAGE, *[image for name in versions for image in INNER_IMAGES[name]], timeout_seconds=1800)
     with concurrent.futures.ThreadPoolExecutor(len(MACHINES)) as pool:
         list(pool.map(lambda machine: load_images(machine, archive), MACHINES))
     os.remove(archive)
     authority, certificates = generate_certificates()
     passwords = {'PT_REST_PASSWORD': password(), 'PT_SUPERUSER_PASSWORD': password(), 'PT_REPL_PASSWORD': password()}
+    environments = {machine: machine_environment(machine, authority, certificates[machine], passwords) for machine in MACHINES}
     for machine in MACHINES:
-        install_service(machine, machine_environment(machine, authority, certificates[machine], passwords))
+        use_images(machine, version)
+        install_service(machine, version, environments[machine])
+        if version == 'test':
+            deploy_hook(machine)
     STATE.write_text(json.dumps({'superuser_password': passwords['PT_SUPERUSER_PASSWORD'],
-                                 'rest_password': passwords['PT_REST_PASSWORD']}))
+                                 'rest_password': passwords['PT_REST_PASSWORD'], 'environments': environments}))
     with concurrent.futures.ThreadPoolExecutor(len(VOTERS)) as pool:
         list(pool.map(lambda machine: compose(machine, 'up', '-d', '--no-build', 'etcd'), VOTERS))
     compose('m1', 'up', '-d', '--no-build', 'db', 'ha')
@@ -387,15 +418,21 @@ def entry_state(machine):
     return [row.split() for row in rows if row.strip()]
 
 
-def entry_process(machine):
-    """入口当前工作进程号(每次重载换一个)与入口日志里至今的重载次数。"""
+def worker_pid(machine):
+    """入口当前工作进程号(每次重载换一个);入口不在时为 None。"""
     script = ('import socket\ns=socket.socket(socket.AF_UNIX);s.connect("/tmp/haproxy.sock");s.sendall(b"show info\\n")\n'
               'd=b""\nwhile True:\n c=s.recv(65536)\n if not c: break\n d+=c\n'
               'print([x.split(": ")[1] for x in d.decode().splitlines() if x.startswith("Pid: ")][0])\n')
-    pid = on_machine(machine, 'exec', 'pt-ha', 'python3', '-c', script, check=False, timeout_seconds=20).strip()
+    return on_machine(machine, 'exec', 'pt-ha', 'python3', '-c', script, check=False, timeout_seconds=20).strip() or None
+
+
+def entry_process(machine):
+    """入口当前工作进程号与入口日志里至今的重载次数。"""
+    pid = worker_pid(machine)
     logs = subprocess.run(['docker', 'exec', machine_name(machine), 'docker', 'logs', 'pt-ha'], capture_output=True, text=True,
                           timeout=60)
-    return {'pid': pid or None, 'reloads': (logs.stdout + logs.stderr).count('entry: reloading')}
+    text = logs.stdout + logs.stderr
+    return {'pid': pid or None, 'reloads': text.count('entry: reloading') + text.count('entry: reloaded')}
 
 
 def entry_processes():
@@ -978,6 +1015,345 @@ def scenario_probe_logging(fleet):
     return {'settings': settings, 'lines': lines}
 
 
+# ---------------- 旧版升新版 ----------------
+
+REGISTRATION_TTL_SECONDS = 30
+SETTLE_SECONDS = 40      # 每步之后再看 40 秒:旧版入口重载后,旧工作进程 30 秒后掐断旧连接
+WRONG_SUBNET = '10.254.241.0/28'
+PROGRESS = Path('/drill/upgrade-progress.json')      # 每步写一次,场景中途失败时已量到的数字不丢
+
+
+def wall_to_monotonic(wall):
+    return wall - time.time() + now()
+
+
+CONTAINER_ACTIONS = ('create', 'start', 'kill', 'die', 'stop', 'destroy', 'rename')
+
+
+class EventStream(threading.Thread):
+    """一台机器上容器生命周期事件的实时流(docker 只在内存里留最近几百条事件,演练的 exec 采样会把它们挤掉,所以边发生边记)。"""
+
+    def __init__(self, machine):
+        super().__init__(daemon=True)
+        self.machine = machine
+        self.rows = []
+        filters = [argument for action in CONTAINER_ACTIONS for argument in ('--filter', f'event={action}')]
+        self.process = subprocess.Popen(['docker', 'exec', machine_name(machine), 'docker', 'events', '--filter', 'type=container',
+                                         *filters, '--format', '{{json .}}'], stdout=subprocess.PIPE, text=True)
+
+    def run(self):
+        for line in self.process.stdout:
+            event = json.loads(line)
+            attributes = event.get('Actor', {}).get('Attributes', {})
+            name = attributes.get('name', '')
+            if any(name.endswith(suffix) for suffix in ('pt-db', 'pt-ha', 'pt-etcd', 'pt-tls-init')):
+                self.rows.append({'t': wall_to_monotonic(event['timeNano'] / 1e9), 'name': name, 'id': event['Actor']['ID'][:12],
+                                  'action': event['Action'].split(':')[0], 'signal': attributes.get('signal'),
+                                  'exit_code': attributes.get('exitCode')})
+
+    def between(self, begin, end):
+        return sorted((row for row in list(self.rows) if begin <= row['t'] < end), key=lambda row: row['t'])
+
+    def stop(self):
+        self.process.kill()
+        self.join(10)
+
+
+def container_state(machine, name):
+    output = on_machine(machine, 'inspect', name, '--format', '{{.Id}} {{.State.Status}} {{or (index .Config "StopTimeout") "default-10"}}', check=False).split()
+    return {'id': output[0][:12], 'status': output[1], 'stop_timeout': output[2]} if output else None
+
+
+def member_records():
+    """etcd 里的成员登记:成员名 -> (状态, 角色)。依次借一台投票机上的 etcd 容器执行(正在升级的那台可能不在)。"""
+    output = []
+    for voter in VOTERS:
+        result = subprocess.run(['docker', 'exec', machine_name(voter), 'docker', 'exec', 'pt-etcd', 'etcdctl',
+                                 f'--endpoints={",".join(f"https://{MACHINES[name]}:2379" for name in VOTERS)}', '--cacert=/tls/ca.crt',
+                                 '--cert=/tls/node.crt', '--key=/tls/node.key', 'get', '--prefix', '/one/supabase-main/members/'],
+                                capture_output=True, text=True, timeout=20)
+        if result.returncode == 0:
+            output = result.stdout.splitlines()
+            break
+    else:
+        raise RuntimeError('no voter answered')
+    members = {}
+    for key, value in zip(output[0::2], output[1::2]):
+        try:
+            record = json.loads(value)
+        except ValueError:
+            continue
+        members[key.rsplit('/', 1)[1]] = (record.get('state'), record.get('role'))
+    return members
+
+
+class Poller(threading.Thread):
+    """每 interval 秒调一次 probe,记下 (时刻, 结果)。"""
+
+    def __init__(self, probe, interval_seconds):
+        super().__init__(daemon=True)
+        self.probe, self.interval_seconds = probe, interval_seconds
+        self.records = []
+        self.halt = threading.Event()
+
+    def run(self):
+        while not self.halt.is_set():
+            started = now()
+            try:
+                value = self.probe()
+            except Exception as failure:
+                value = {'error': error_text(failure)}
+            self.records.append((started, value))
+            self.halt.wait(max(0.0, self.interval_seconds - (now() - started)))
+
+    def stop(self):
+        self.halt.set()
+        self.join(30)
+        return self.records
+
+
+def reloads_between(records, begin, end):
+    """入口工作进程号在 [begin, end) 内换了几次(入口容器重建造成的空档不算重载)、各次的时刻。"""
+    changes, previous = [], None
+    for at, pid in records:
+        if pid is None or isinstance(pid, dict):
+            continue
+        if previous is not None and pid != previous and begin <= at < end:
+            changes.append(round((at - begin) * 1000))
+        previous = pid
+    return changes
+
+
+def hardened_hba():
+    """线上首次加固后的动态连接名单:引导规则里的本地、复制、回环几行 + 每台库机器(与演练客户端)单地址 + 本机网段。"""
+    lines = (SOURCES['test'] / 'patroni.yml').read_text().split('pg_hba: &initial_pg_hba', 1)[1].split('  dcs:', 1)[0].splitlines()
+    rows = [line.strip()[2:] for line in lines if line.strip().startswith('- ')]
+    kept = [row for row in rows if row.split()[0] == 'local' or row.split()[1] == 'replication' or row.split()[3] in ('127.0.0.1/32', '::1/128')]
+    return kept + [f'host all all {address}/32 scram-sha-256' for address in [*MACHINES.values(), RUNNER_ADDRESS]] + \
+        ['host all all samenet scram-sha-256']
+
+
+def apply_hardened_hba(fleet):
+    rules = hardened_hba()
+    run('docker', 'exec', '-i', machine_name('m1'), 'docker', 'exec', '-i', '-u', 'postgres', 'pt-db', 'patronictl', '-c',
+        '/etc/patroni/patroni.yml', 'edit-config', '--apply', '-', '--force', input_bytes=json.dumps({'postgresql': {'pg_hba': rules}}).encode())
+    started = now()
+    while now() - started < 120:
+        try:
+            if all(fleet.sql(machine, "select count(*) from pg_hba_file_rules where address = 'samenet'")[0][0] == 1 and
+                   fleet.sql(machine, "select count(*) from pg_hba_file_rules where address = '0.0.0.0' and database <> '{replication}'")[0][0] == 0 for machine in MACHINES):
+                return rules
+        except Exception:
+            pass
+        time.sleep(1)
+    raise RuntimeError('hardened pg_hba not applied')
+
+
+def client_address(fleet, machine, port):
+    """经某台机器的某个口连进去,库看到的来源地址与落在哪个成员。"""
+    connection = fleet.connect(machine, port, 'drill-source')
+    try:
+        cursor = connection.cursor()
+        cursor.execute('select inet_client_addr()::text')
+        address = cursor.fetchone()[0]
+        member, _ = fleet.landing(connection)
+        return {'member': member, 'source': address.split('/')[0]}
+    finally:
+        connection.close()
+
+
+def entry_container_address(machine):
+    return on_machine(machine, 'inspect', 'pt-ha', '--format', '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}').strip()
+
+
+def caught_up(fleet, leader, member):
+    """先取主库当前位置,再看从库已回放到哪:回放位置不小于它,就算追平。"""
+    target = fleet.sql(leader, 'select pg_current_wal_lsn()::text')[0][0]
+    return fleet.sql(member, 'select pg_last_wal_replay_lsn() >= %s::pg_lsn', (target,))[0][0]
+
+
+def wait_caught_up(fleet, leader, member, timeout_seconds=600):
+    started = now()
+    while now() - started < timeout_seconds:
+        try:
+            if caught_up(fleet, leader, member):
+                return now()
+        except Exception:
+            pass
+        time.sleep(0.2)
+    return None
+
+
+def upgrade_step(fleet, machine, environments, monitors):
+    """按平台标准部署升级一台:换检出与 .env、构建(此处为换镜像名)、部署钩子、compose up。量库容器重建与重新登记、复制追平。"""
+    leader = next(name for name, (_, role) in member_records().items() if role in ('master', 'primary'))
+    install_service(machine, 'test', environments[machine])
+    use_images(machine, 'test')
+    old_database = container_state(machine, 'pt-db')['id']
+    begin = now()
+    deploy_hook(machine)
+    output = compose(machine, 'up', '-d', '--no-build', '--remove-orphans')
+    up_done = now()
+    members = wait_members(list(MACHINES))
+    caught = wait_caught_up(fleet, next(row['Member'] for row in members if row['Role'] == 'Leader'), machine) if machine != leader else None
+    time.sleep(SETTLE_SECONDS)
+    end = now()
+    events = monitors['events'][machine].between(begin - 1, now())
+    database = [row for row in events if row['name'].endswith('pt-db')]
+    old_kill = next((row for row in database if row['action'] == 'kill' and row['id'] == old_database), None)
+    old_die = next((row for row in database if row['action'] == 'die' and row['id'] == old_database), None)
+    new_create = next((row for row in database if row['action'] == 'create' and row['id'] != old_database), None)
+    new_start = next((row for row in database if row['action'] == 'start' and row['id'] != old_database), None)
+    stopped_at = old_die['t'] if old_die else None
+    # 登记:从旧库停下起,etcd 里这台的成员登记什么时候消失、什么时候以 running 重新出现
+    member_rows = [(at, value.get(machine) if isinstance(value, dict) and 'error' not in value else 'unknown')
+                   for at, value in monitors['members'].records if at >= begin]
+    gone = next((at for at, value in member_rows if value is None), None)
+    registered = next((at for at, value in member_rows if new_start and at >= new_start['t'] and value not in (None, 'unknown')
+                       and value[0] in ('running', 'streaming')), None)
+    report = {'machine': machine, 'leader_at_step': machine == leader, 'old_database_id': old_database, 'hook_and_up_ms': round((up_done - begin) * 1000),
+              'compose_output_tail': output[-300:],
+              'events': [{key: row[key] for key in ('name', 'id', 'action', 'signal', 'exit_code')} | {'ms': round((row['t'] - begin) * 1000)}
+                         for row in events],
+              'old_database_stop_signal_to_exit_ms': round((old_die['t'] - old_kill['t']) * 1000) if old_kill and old_die else None,
+              'old_database_exit_code': old_die and old_die['exit_code'],
+              'old_stopped_before_new_created': bool(old_die and new_create and old_die['t'] <= new_create['t']),
+              'stopped_to_new_started_ms': round((new_start['t'] - stopped_at) * 1000) if new_start and stopped_at else None,
+              'member_unregistered_after_stop_ms': round((gone - stopped_at) * 1000) if gone and stopped_at else None,
+              'stopped_to_registered_ms': round((registered - stopped_at) * 1000) if registered and stopped_at else None,
+              'stopped_to_caught_up_ms': round((caught - stopped_at) * 1000) if caught and stopped_at else None,
+              'database_container': container_state(machine, 'pt-db')}
+    report['registered_within_ttl'] = (report['stopped_to_registered_ms'] is not None
+                                       and report['stopped_to_registered_ms'] < REGISTRATION_TTL_SECONDS * 1000
+                                       and report['member_unregistered_after_stop_ms'] is None)
+    return report, begin, end
+
+
+def window_report(load, monitors, begin, end, upgraded, skip=()):
+    """[begin, end) 内:每台写口新连接、写池长连接的失败与时间窗;已升级机器的读口;其它机器入口的重载。"""
+    def part(rows):
+        return summarize([row for row in rows if begin <= row['t'] < end], begin)
+    return {'write_new': {machine: part(thread.records) for machine, thread in load['write_new'].items()},
+            'write_pool': {machine: part(thread.records) for machine, thread in load['write_pool'].items()},
+            'read_upgraded': {machine: part(thread.records) for machine, thread in load['read'].items() if machine in upgraded},
+            'entry_reloads_ms': {machine: reloads_between(monitors['pids'][machine].records, begin, end)
+                                 for machine in MACHINES if machine not in skip}}
+
+
+def bypass_case(fleet, machine, environments, extra, description, events):
+    """不跑部署钩子、把错误的地址/子网写进 .env 直接 compose up:旧库容器会不会先被停掉。之后按正确步骤恢复。"""
+    before = container_state(machine, 'pt-db')
+    write_environment(machine, environments[machine].replace(f'PT_NETWORK_SUBNET={SUBNET_FIXED}\n', '') + extra)
+    begin = now()
+    result = subprocess.run(['docker', 'exec', machine_name(machine), 'docker', 'compose', '--env-file', f'{INSTALL}/.env', '-f',
+                             COMPOSE_FILE, '-p', 'patroni', 'up', '-d', '--no-build', '--remove-orphans'],
+                            capture_output=True, text=True, timeout=600)
+    after = {name: container_state(machine, name) for name in ('pt-db', 'pt-ha', 'pt-etcd')}
+    renamed = [line for line in on_machine(machine, 'ps', '-a', '--format', '{{.Names}} {{.Status}}').splitlines() if 'pt-db' in line]
+    network = on_machine(machine, 'network', 'inspect', 'patroni-fixed', '--format', '{{json .IPAM.Config}}', check=False).strip()
+    events = events.between(begin - 1, now())
+    report = {'case': description, 'compose_exit': result.returncode, 'compose_error': (result.stderr or '').strip().splitlines()[-3:],
+              'database_before': before, 'containers_after': after, 'database_containers_after': renamed, 'network_after': network,
+              'events': [{key: row[key] for key in ('name', 'action', 'signal', 'exit_code')} | {'ms': round((row['t'] - begin) * 1000)}
+                         for row in events]}
+    # 恢复:网络若被改成了错误的子网,先停掉这台的容器、按精确名删掉这张网,再按正确步骤部署
+    if network and SUBNET_FIXED not in network:
+        compose(machine, 'down', check=False)
+        on_machine(machine, 'network', 'rm', 'patroni-fixed', check=False)
+    write_environment(machine, environments[machine])
+    recovered_from = now()
+    deploy_hook(machine)
+    compose(machine, 'up', '-d', '--no-build', '--remove-orphans')
+    wait_members(list(MACHINES))
+    report['recovered_ms'] = round((now() - recovered_from) * 1000)
+    return report
+
+
+def scenario_upgrade(fleet):
+    """旧版升新版(进度稿 §4 第 1 步):四台先跑旧版,按「三台从库逐台 → 计划切主到已升级的从库 → 原主库那台」升级。
+    全程每台写口(新连接每 100 毫秒、写池长连接)与已升级机器的读口持续采样;etcd 成员登记、各入口工作进程号每 0.5 秒采样。"""
+    state = load_state()
+    environments = state['environments']
+    leader, replicas = roles()
+    result = {'order': [*replicas, leader], 'hba': apply_hardened_hba(fleet)}
+    result['old_local_entry_source'] = client_address(fleet, leader, WRITE_PORT)
+    result['old_local_entry_gateway'] = on_machine(leader, 'network', 'inspect', 'patroni-fixed', '--format',
+                                                   '{{(index .IPAM.Config 0).Gateway}}').strip()
+    # 部署钩子拦截:子网配成与本机固定网络不同,钩子报错退出、旧库容器原样在跑
+    first = replicas[0]
+    before = container_state(first, 'pt-db')
+    install_service(first, 'test', environments[first].replace(f'PT_NETWORK_SUBNET={SUBNET_FIXED}', f'PT_NETWORK_SUBNET={WRONG_SUBNET}'))
+    refused = deploy_hook(first, check=False)
+    result['hook_refusal'] = {'exit': refused.returncode, 'error': refused.stderr.strip().splitlines()[-1:], 'database_before': before,
+                              'database_after': container_state(first, 'pt-db')}
+
+    load = traffic(fleet)
+    start_pools(load)
+    monitors = {'members': Poller(member_records, 0.5), 'pids': {machine: Poller(lambda machine=machine: worker_pid(machine), 0.5)
+                                                                  for machine in MACHINES},
+                'events': {machine: EventStream(machine) for machine in MACHINES}}
+    for stream in monitors['events'].values():
+        stream.start()
+    monitors['members'].start()
+    for poller in monitors['pids'].values():
+        poller.start()
+    time.sleep(3)
+    steps, upgraded = [], set()
+    for machine in replicas:
+        report, begin, end = upgrade_step(fleet, machine, environments, monitors)
+        steps.append({**report, **window_report(load, monitors, begin, end, set(upgraded), skip=(machine,))})
+        upgraded.add(machine)
+        PROGRESS.write_text(json.dumps({**result, 'steps': steps}, ensure_ascii=False))
+    # 计划切主到第一台已升级的从库
+    candidate = replicas[0]
+    begin = now()
+    output = patronictl(candidate, 'switchover', '--leader', leader, '--candidate', candidate, '--force')
+    wait_members(list(MACHINES))
+    time.sleep(SETTLE_SECONDS)
+    steps.append({'machine': 'switchover', 'old': leader, 'new': candidate, 'command_ok': 'Successfully switched' in output,
+                  **window_report(load, monitors, begin, now(), upgraded)})
+    report, begin, end = upgrade_step(fleet, leader, environments, monitors)
+    steps.append({**report, **window_report(load, monitors, begin, end, set(upgraded), skip=(leader,))})
+    upgraded.add(leader)
+    PROGRESS.write_text(json.dumps({**result, 'steps': steps}, ensure_ascii=False))
+    records = stop_traffic(load)
+    monitors['members'].stop()
+    for poller in monitors['pids'].values():
+        poller.stop()
+    result['steps'] = steps
+    result['new_local_entry'] = {machine: {**client_address(fleet, machine, READ_PORT), 'entry_container': entry_container_address(machine)}
+                                 for machine in MACHINES}
+    result['new_primary_entry'] = client_address(fleet, candidate, WRITE_PORT)
+    result['writes_total'] = {machine: summarize(rows, rows[0]['t'] if rows else 0) for machine, rows in records['write_new'].items()}
+
+    # 绕过部署钩子:错误地址 / 错误子网直接 compose up(在一台不是主库、最好不带投票成员的机器上)
+    new_leader, new_replicas = roles()
+    target = 'm4' if 'm4' in new_replicas else new_replicas[-1]
+    result['bypass'] = [
+        bypass_case(fleet, target, environments, f'PT_NETWORK_SUBNET={SUBNET_FIXED}\nPT_DB_ADDRESS=10.254.241.14\n',
+                    'address_outside_subnet', monitors['events'][target]),
+        bypass_case(fleet, target, environments, f'PT_NETWORK_SUBNET={WRONG_SUBNET}\nPT_DB_ADDRESS=10.254.241.14\n',
+                    'subnet_changed', monitors['events'][target]),
+    ]
+    PROGRESS.write_text(json.dumps(result, ensure_ascii=False))
+    # 主库那台停库容器(按编排文件的停止等待时间):先写入约 256 兆字节让关库要写的脏页多一些
+    fill_wal(fleet, new_leader, 256)
+    begin = now()
+    on_machine(new_leader, 'stop', 'pt-db', timeout_seconds=900)
+    time.sleep(1)
+    events = [row for row in monitors['events'][new_leader].between(begin - 1, now()) if row['name'] == 'pt-db']
+    kill = next((row for row in events if row['action'] == 'kill'), None)
+    die = next((row for row in events if row['action'] == 'die'), None)
+    result['primary_container_stop'] = {'leader': new_leader, 'stop_timeout': container_state(new_leader, 'pt-db')['stop_timeout'],
+                                        'signal_to_exit_ms': round((die['t'] - kill['t']) * 1000) if kill and die else None,
+                                        'exit_code': die and die['exit_code'], 'signals': [row['signal'] for row in events if row['action'] == 'kill']}
+    on_machine(new_leader, 'start', 'pt-db')
+    fleet.sql(roles()[0], 'truncate drill_fill')
+    wait_members(list(MACHINES))
+    for stream in monitors['events'].values():
+        stream.stop()
+    return result
+
 SCENARIOS = {
     'primary_process_dead': scenario_primary_process_dead,
     'local_replica': scenario_local_replica,
@@ -990,13 +1366,14 @@ SCENARIOS = {
     'local_rebuild': scenario_local_rebuild,
     'connection_limits': scenario_connection_limits,
     'probe_logging': scenario_probe_logging,
+    'upgrade': scenario_upgrade,
 }
 
 
 def main():
     command = sys.argv[1]
     if command == 'up':
-        print(json.dumps(up()))
+        print(json.dumps(up(*sys.argv[2:3])))
     elif command == 'down':
         down()
     elif command == 'members':

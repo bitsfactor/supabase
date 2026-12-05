@@ -8,8 +8,11 @@ networks:
     name: patroni-fixed
     ipam:
       config:
-        - subnet: ${PT_NETWORK_SUBNET:-10.254.240.0/28}
+        - subnet: ${PT_NETWORK_SUBNET:?set in .deploy.patroni.yaml}
 x-tls: &tls {pt-tls: {}}
+# 库容器内的端口只在这里定义:库(Postgres)与选主组件(Patroni REST)监听它们,发布端口与本机入口连本机库都取它们。
+x-database-container-port: &database_container_port 5432
+x-api-container-port: &api_container_port 8008
 services:
   tls-init:
     build: {context: .., dockerfile: Dockerfile.haproxy}
@@ -61,9 +64,15 @@ services:
     restart: unless-stopped
     depends_on: {tls-init: {condition: service_completed_successfully}}
     shm_size: 16gb
-    ports: ["5433:5432", "8008:8008"]
-    # 固定地址:本机入口连本机库走它(不经发布端口的转发程序);须在 PT_NETWORK_SUBNET 内
-    networks: {default: {ipv4_address: "${PT_DB_ADDRESS:-10.254.240.14}"}}
+    # 停库要等库自己关完(关库时写检查点):超时被强杀,下次启动要做崩溃恢复,离开成员登记更久。
+    # 测试库组实测从库 2.4–8.7 秒、主库 1.6 秒正常关完,已接近 docker 默认的 10 秒;线上数据与脏页远多于测试库组,
+    # 所以给到 120 秒。这是上限,不是等待时长:关完就走。
+    stop_grace_period: 120s
+    ports:
+      - {target: *database_container_port, published: "5433"}
+      - {target: *api_container_port, published: "8008"}
+    # 固定地址:本机入口连本机库走它(不经发布端口的转发程序)。由部署钩子 pre-deploy.sh 按 PT_NETWORK_SUBNET 推导后写进 .env
+    networks: {default: {ipv4_address: "${PT_DB_ADDRESS:?derived from PT_NETWORK_SUBNET by docker/patroni/service/pre-deploy.sh}"}}
     volumes:
       - ${PT_DATA_DIR:-/opt/supabase/docker/volumes/db/data}:/var/lib/postgresql/data
       - db-config:/etc/postgresql-custom      # 原 supabase 的 db-config 卷:里面有 pgsodium 根密钥,必须挂回同一个卷
@@ -74,6 +83,8 @@ services:
       PT_HOST: ${PT_HOST}
       PT_PG_PORT: ${PT_PG_PORT:-5433}
       PT_REST_PORT: ${PT_REST_PORT:-8008}
+      PT_PG_LISTEN_PORT: *database_container_port
+      PT_REST_LISTEN_PORT: *api_container_port
       PT_ETCD_HOSTS: ${PT_ETCD_HOSTS}
       PT_REST_PASSWORD: ${PT_REST_PASSWORD}
       PT_SUPERUSER_PASSWORD: ${PT_SUPERUSER_PASSWORD}
@@ -105,10 +116,10 @@ services:
       ENTRY_READ_PORT: "5001"
       ENTRY_LOCAL_MEMBER: ${PT_NAME}      # 读口首选的本机成员 = 本机 Patroni 成员名
       ENTRY_READ_LAG_BYTES: "16777216"      # 读口落后阈值 16 兆字节;全舰队同一个值,改它 = 逐台重建入口
-      # 本机成员(写口、读口、读口检查)连库容器的固定地址与容器内端口(db 的 5432 / 8008),不经本机发布端口
-      ENTRY_LOCAL_ADDRESS: ${PT_DB_ADDRESS:-10.254.240.14}
-      ENTRY_LOCAL_DB_PORT: "5432"
-      ENTRY_LOCAL_API_PORT: "8008"
+      # 本机成员(写口、读口、读口检查)连库容器的固定地址与容器内端口,不经本机发布端口
+      ENTRY_LOCAL_ADDRESS: ${PT_DB_ADDRESS:?derived from PT_NETWORK_SUBNET by docker/patroni/service/pre-deploy.sh}
+      ENTRY_LOCAL_DB_PORT: *database_container_port
+      ENTRY_LOCAL_API_PORT: *api_container_port
       PT_SCOPE: ${PT_SCOPE:-supabase-main}
       PT_ETCD_HOSTS: ${PT_ETCD_HOSTS}      # 非投票机也要能读 etcd(confd 盯成员表)
       ENTRY_BACKUP: ${ENTRY_BACKUP:-}      # 仅迁移期:旧主库 IP:端口,当备用后端(迁移完清空)

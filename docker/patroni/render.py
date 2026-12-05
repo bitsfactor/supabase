@@ -6,7 +6,7 @@ import string
 import sys
 
 # 只有这几项有缺省值。其余(端口、必须一致的参数、口令)一律必填,缺了大声失败,不留悄悄走错的缺省:
-# PT_PG_PORT / PT_REST_PORT(生产库容器 5432 发布在宿主 5433)、PT_MAX_*(取自 production/params.env)。
+# PT_PG_PORT / PT_REST_PORT(登记给别的成员的发布端口)、PT_PG_LISTEN_PORT / PT_REST_LISTEN_PORT(容器内监听,由编排文件给)、PT_MAX_*(取自 production/params.env)。
 ENV_DEFAULTS = {
     "PT_SCOPE": "supabase-main",
     "PT_NOSYNC": "false",

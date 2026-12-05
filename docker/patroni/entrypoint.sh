@@ -4,7 +4,7 @@ set -euo pipefail
 # 带参数(如 iptables / tc,测试环境断网演练用)就直接执行该命令
 [ $# -gt 0 ] && exec "$@"
 # 仅测试环境:模拟「宿主 5433 → 容器 5432」的端口发布(生产由 docker 的 ports 做);生产不设此变量
-[ -n "${PT_TEST_PG_REDIRECT:-}" ] && iptables -t nat -A PREROUTING -p tcp --dport "$PT_TEST_PG_REDIRECT" -j REDIRECT --to-ports 5432
+[ -n "${PT_TEST_PG_REDIRECT:-}" ] && iptables -t nat -A PREROUTING -p tcp --dport "$PT_TEST_PG_REDIRECT" -j REDIRECT --to-ports "$PT_PG_LISTEN_PORT"
 mkdir -p /var/run/postgresql /var/log/patroni /etc/patroni
 chown postgres:postgres /var/run/postgresql /var/log/patroni
 chmod 03775 /var/run/postgresql

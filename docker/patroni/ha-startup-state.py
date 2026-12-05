@@ -2,23 +2,26 @@
 """库入口的启动与重载(HAProxy 2.8 原生状态文件)。
 
 启动:写口每个受检成员、读口每个成员的检查后端先 DOWN,实际健康检查通过才接流(初始 UP 不能证明成员合格)。
-重载(confd 渲染出新配置后调用):
-  - 新配置与运行中的配置相比只是少了成员(或完全相同)时不重载:消失的成员留在运行配置里由检查判下线,
-    原样回来也不重载。真正移除的成员在下一次需要重载(新增成员、成员地址变化、模板或启动参数变化)或入口重建时消失。
-  - 需要重载时,先从运行中的进程取各后端当前状态写进状态文件,只有新出现(或地址变了)的后端从 DOWN 起步;
+重载(confd 渲染出新配置后调用,加 --reload):
+  - 新配置与运行中的配置(副本)相比只是少了成员(或完全相同)时不重载、不写任何文件:消失的成员留在运行配置里由检查判下线,
+    原样回来也不重载。真正移除的成员在下一次需要重载(新增成员、成员地址或端口变化、模板或启动参数变化)或入口重建时消失。
+  - 需要重载时,先从运行中的进程取各后端当前状态写进状态文件,只有新出现(或地址、端口变了)的后端从 DOWN 起步;
     取不到运行状态时退回全部 DOWN 起步并记一行日志。
+  - 发重载信号后等管理套接字答出新的工作进程号,才把新配置记为副本。等不到算重载失败:记一行日志、退出码非零,
+    并把 confd 的目标文件换回运行中的配置,下一次渲染(任一成员登记变化)时 confd 看到差异会再调一次本脚本重试。
+日志写标准错误(confd 的 reload_cmd 把它转到入口容器日志)。
 """
+import argparse
 import ipaddress
 import os
 from pathlib import Path
 import signal
 import socket
 import sys
+import time
 
-STATE_PATH = Path('/tmp/primary-startup.state')
-RUNNING_PATH = Path('/tmp/haproxy.running.cfg')
-SOCKET_PATH = '/tmp/haproxy.sock'
 SOCKET_TIMEOUT_SECONDS = 2
+RELOAD_POLL_MS = 50
 STATE_HEADER = ('# be_id be_name srv_id srv_name srv_addr srv_op_state srv_admin_state srv_uweight srv_iweight '
                 'srv_time_since_last_change srv_check_status srv_check_result srv_check_health srv_check_state '
                 'srv_agent_state bk_f_forced_id srv_f_forced_id srv_fqdn srv_port srvrecord srv_use_ssl srv_check_port '
@@ -118,23 +121,40 @@ def needs_reload(running_configuration, new_configuration):
 
 
 def log(message):
-    """写到入口容器的日志(confd 吞掉重载命令自己的输出)。"""
-    try:
-        with open('/proc/1/fd/2', 'a') as stream:
-            stream.write(f'entry: {message}\n')
-    except OSError:
-        sys.stderr.write(f'entry: {message}\n')
+    sys.stderr.write(f'entry: {message}\n')
+    sys.stderr.flush()
 
 
-def read_server_state():
+def query(socket_path, command):
+    """管理套接字上执行一条命令,返回全部输出(连不上或超时抛 OSError)。"""
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(SOCKET_TIMEOUT_SECONDS)
-        connection.connect(SOCKET_PATH)
-        connection.sendall(b'show servers state\n')
+        connection.connect(socket_path)
+        connection.sendall(command.encode() + b'\n')
         content = b''
         while chunk := connection.recv(65536):
             content += chunk
     return content.decode()
+
+
+def worker_pid(socket_path):
+    """当前工作进程号;取不到为 None。"""
+    try:
+        info = query(socket_path, 'show info')
+    except OSError:
+        return None
+    return next((line.split(': ', 1)[1].strip() for line in info.splitlines() if line.startswith('Pid: ')), None)
+
+
+def wait_new_worker(socket_path, previous_pid, timeout_ms):
+    """每 RELOAD_POLL_MS 问一次,最多问 timeout_ms / RELOAD_POLL_MS 次,等管理套接字答出与 previous_pid 不同的工作进程号;
+    等不到返回 None。"""
+    for _ in range(max(1, timeout_ms // RELOAD_POLL_MS)):
+        current = worker_pid(socket_path)
+        if current is not None and current != previous_pid:
+            return current
+        time.sleep(RELOAD_POLL_MS / 1000)
+    return None
 
 
 def write_private(path, content):
@@ -144,24 +164,49 @@ def write_private(path, content):
     temporary.replace(path)
 
 
-def main():
-    configuration = Path(sys.argv[1]).read_text()
-    reload = len(sys.argv) == 3 and sys.argv[2] == '--reload'
-    running = None
-    if reload:
-        if RUNNING_PATH.exists() and not needs_reload(RUNNING_PATH.read_text(), configuration):
-            log('members only went missing or came back unchanged; not reloading')
-            return
-        try:
-            running = running_rows(read_server_state())
-        except OSError as error:
-            log(f'running server state unavailable ({error}); every backend starts DOWN')
-    write_private(STATE_PATH, render_state(configuration, running))
-    write_private(RUNNING_PATH, configuration)
-    if reload:
-        log('reloading with the running backend states' if running is not None else 'reloading')
-        os.kill(1, signal.SIGUSR2)
+def reload(arguments, configuration_path, configuration):
+    running_configuration = arguments.running.read_text() if arguments.running.exists() else None
+    if running_configuration is not None and not needs_reload(running_configuration, configuration):
+        log('members only went missing or came back unchanged; not reloading')
+        return 0
+    try:
+        running = running_rows(query(arguments.socket, 'show servers state'))
+    except OSError as error:
+        running = None
+        log(f'running server state unavailable ({error}); every backend starts DOWN')
+    previous_pid = worker_pid(arguments.socket)
+    write_private(arguments.state, render_state(configuration, running))
+    os.kill(arguments.master_pid, signal.SIGUSR2)
+    current_pid = wait_new_worker(arguments.socket, previous_pid, arguments.reload_timeout_ms)
+    if current_pid is None:
+        if running_configuration is not None:
+            configuration_path.write_text(running_configuration)
+        log(f'reload not confirmed within {arguments.reload_timeout_ms} ms (worker still {previous_pid}); '
+            'kept the running configuration, retrying on the next render')
+        return 1
+    write_private(arguments.running, configuration)
+    log(f'reloaded with {"the running backend states" if running is not None else "every backend DOWN"}; '
+        f'worker {previous_pid} -> {current_pid}')
+    return 0
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description='库入口的启动状态文件与重载')
+    parser.add_argument('configuration', type=Path)
+    parser.add_argument('--reload', action='store_true')
+    parser.add_argument('--state', type=Path, default=Path('/tmp/primary-startup.state'))
+    parser.add_argument('--running', type=Path, default=Path('/tmp/haproxy.running.cfg'))
+    parser.add_argument('--socket', default='/tmp/haproxy.sock')
+    parser.add_argument('--master-pid', type=int, default=1)
+    parser.add_argument('--reload-timeout-ms', type=int, default=10000)
+    arguments = parser.parse_args(argv)
+    configuration = arguments.configuration.read_text()
+    if arguments.reload:
+        return reload(arguments, arguments.configuration, configuration)
+    write_private(arguments.state, render_state(configuration))
+    write_private(arguments.running, configuration)
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main(sys.argv[1:]))
