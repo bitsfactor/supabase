@@ -12,6 +12,10 @@ defaults
     mode tcp
     log global
     retries 2
+    # 每次重试都重新挑后端(只在当前判为主的后端里挑,没有就立即断开),不在原后端上重试。
+    # 防的是:连接已带着客户端启动包在等重试,旧主此时被判下线,清场掐不掉这种连接;
+    # 若在原后端上重试,旧主以从库身份重启后会被连上并一直留着,写入全部报只读。
+    option redispatch 1
     timeout connect 3s
     timeout client 1h
     timeout server 1h

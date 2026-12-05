@@ -80,6 +80,8 @@ class PatroniTests(unittest.TestCase):
         self.assertIn('on-marked-up shutdown-backup-sessions', defaults)
         self.assertIn('on-marked-down shutdown-sessions', defaults)
         self.assertIn('check-ssl verify required', defaults)
+        # 行为由 test_entry_switchover 的切主演练验证(需 docker,默认跳过);这里守住配置不被改回。
+        self.assertIn('\n    option redispatch 1\n', template)
         self.assertIn('server legacy {{getenv "ENTRY_BACKUP"}} backup', template)
 
     def test_service_configuration_isolates_rehearsal_with_unchanged_defaults(self):
