@@ -1,0 +1,897 @@
+"""库入口测试库组:四台「机器」各跑一份平台标准部署(真 Patroni + 真 etcd + 真 Postgres + 本仓入口镜像,带证书)。
+
+每台机器是一个 docker-in-docker 容器(自己的 dockerd、自己在外层网络上的地址),里面原样跑 service/docker-compose.yml;
+所以入口连本机库的方式与线上相同:按成员登记的「机器地址:5433」走本机 docker 的端口发布。m1-m3 是投票机,m4 不带 etcd。
+在演练容器(rwdrill-runner,挂外层 docker 套接字)里运行:python3 fleet_drill.py up|down|<场景>...;结果以一行 JSON 写到标准输出。
+所有对象名带 rwdrill- 前缀,只按精确名字删除;口令与证书现场生成,不碰任何线上密钥。
+"""
+import concurrent.futures
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import threading
+import time
+
+import psycopg2
+
+PREFIX = 'rwdrill'
+NETWORK = f'{PREFIX}-wan'
+SUBNET = '10.231.0.0/24'
+MACHINES = {'m1': '10.231.0.11', 'm2': '10.231.0.12', 'm3': '10.231.0.13', 'm4': '10.231.0.14'}
+VOTERS = ('m1', 'm2', 'm3')
+DIND_IMAGE = 'docker:29-dind'
+RUNNER = f'{PREFIX}-runner'
+RUNNER_ADDRESS = '10.231.0.100'
+# 外层镜像名 -> 机器里的名字(与编排文件一致,所以编排文件原样使用、不构建)
+INNER_IMAGES = {'rwdrill-patroni:test': 'one-patroni:15.8.1.085-p4.1.1',
+                'rwdrill-haproxy:test': 'one-patroni-haproxy:2.8',
+                'quay.io/coreos/etcd:v3.5.17': 'quay.io/coreos/etcd:v3.5.17'}
+SOURCE = Path(os.environ.get('FLEET_PATRONI_SOURCE', '/drill/patroni'))
+STATE = Path(os.environ.get('FLEET_STATE', '/drill/state.json'))
+SERVICE = '/srv/patroni/service'
+WRITE_PORT = 5000
+READ_PORT = 5001
+DB_PORT = 5433
+
+
+def run(*arguments, input_bytes=None, timeout_seconds=120, check=True):
+    result = subprocess.run(list(arguments), input=input_bytes, capture_output=True, timeout=timeout_seconds)
+    if check and result.returncode != 0:
+        raise RuntimeError(f'{arguments!r} -> {result.returncode}: {result.stderr.decode(errors="replace")[-2000:]}')
+    return result.stdout.decode(errors='replace')
+
+
+def machine_name(machine):
+    return f'{PREFIX}-{machine}'
+
+
+def on_machine(machine, *arguments, timeout_seconds=120, check=True):
+    """在某台机器的 dockerd 上执行 docker 命令。"""
+    return run('docker', 'exec', machine_name(machine), 'docker', *arguments, timeout_seconds=timeout_seconds, check=check)
+
+
+def compose(machine, *arguments, timeout_seconds=600):
+    return on_machine(machine, 'compose', '--project-directory', SERVICE, '-f', f'{SERVICE}/docker-compose.yml',
+                      *arguments, timeout_seconds=timeout_seconds)
+
+
+def load_state():
+    return json.loads(STATE.read_text())
+
+
+def generate_certificates():
+    output = subprocess.run(
+        ['bash', str(SOURCE / 'tls/gen-certs.sh')], capture_output=True, text=True, check=True, timeout=60,
+        env={**os.environ, 'MACHINES': ' '.join(f'{name}={address}' for name, address in MACHINES.items())}).stdout
+    certificates, machine = {}, None
+    for line in output.splitlines():
+        if line.startswith('# 每机配置: '):
+            machine = line.split(': ', 1)[1]
+            certificates[machine] = {}
+        elif line.startswith('TLS_CA_B64='):
+            authority = line.split('=', 1)[1]
+        elif line.startswith(('TLS_CRT_B64=', 'TLS_KEY_B64=')) and machine:
+            key, value = line.split('=', 1)
+            certificates[machine][key] = value
+    return authority, certificates
+
+
+def password():
+    return secrets.token_urlsafe(24)
+
+
+def machine_environment(machine, authority, certificate, passwords):
+    voters = ','.join(f'{name}=https://{MACHINES[name]}:2380' for name in VOTERS)
+    lines = {
+        'PT_NAME': machine, 'PT_HOST': MACHINES[machine],
+        'PT_ETCD_HOSTS': ','.join(f'{MACHINES[name]}:2379' for name in VOTERS),
+        'ETCD_NAME': machine, 'ETCD_IP': MACHINES[machine], 'ETCD_INITIAL_CLUSTER': voters,
+        'TLS_CA_B64': authority, 'TLS_CRT_B64': certificate['TLS_CRT_B64'], 'TLS_KEY_B64': certificate['TLS_KEY_B64'],
+        **passwords,
+    }
+    if machine in VOTERS:
+        lines['COMPOSE_PROFILES'] = 'etcd'
+    return ''.join(f'{key}={value}\n' for key, value in lines.items())
+
+
+def start_machine(machine):
+    name = machine_name(machine)
+    run('docker', 'run', '-d', '--privileged', '--name', name, '--hostname', machine, '--network', NETWORK,
+        '--ip', MACHINES[machine], '-v', f'{name}-docker:/var/lib/docker', '-e', 'DOCKER_TLS_CERTDIR=', DIND_IMAGE,
+        '--host=unix:///var/run/docker.sock')
+    for _ in range(120):
+        if subprocess.run(['docker', 'exec', name, 'docker', 'version'], capture_output=True, timeout=20).returncode == 0:
+            return
+        time.sleep(1)
+    raise RuntimeError(f'{name}: dockerd did not start')
+
+
+def load_images(machine, archive):
+    with open(archive, 'rb') as handle:
+        subprocess.run(['docker', 'exec', '-i', machine_name(machine), 'docker', 'load'], stdin=handle,
+                       check=True, capture_output=True, timeout=1800)
+    for outer, inner in INNER_IMAGES.items():
+        if outer != inner:
+            on_machine(machine, 'tag', outer, inner)
+
+
+def install_service(machine, environment):
+    name = machine_name(machine)
+    run('docker', 'exec', name, 'mkdir', '-p', '/srv')
+    run('docker', 'cp', str(SOURCE), f'{name}:/srv/patroni')
+    run('docker', 'exec', '-i', name, 'sh', '-c', f'cat > {SERVICE}/.env', input_bytes=environment.encode())
+
+
+def patroni_members(machine):
+    output = on_machine(machine, 'exec', '-u', 'postgres', 'pt-db', 'patronictl', '-c', '/etc/patroni/patroni.yml',
+                        'list', '-f', 'json', check=False, timeout_seconds=30)
+    return json.loads(output) if output.strip().startswith('[') else []
+
+
+def wait_members(expected, timeout_seconds=600):
+    """等到 expected 里的成员都健康:恰好一个主在跑,其余在流复制;任一台能答成员表即可(有的机器可能正被停着)。"""
+    deadline = time.time() + timeout_seconds
+    members = []
+    while time.time() < deadline:
+        for machine in MACHINES:
+            members = patroni_members(machine)
+            if members:
+                break
+        states = {row['Member']: (row['Role'], row['State']) for row in members}
+        leaders = [name for name, (role, state) in states.items() if role == 'Leader' and state == 'running']
+        if len(leaders) == 1 and all(name in states and (name in leaders or states[name][1] == 'streaming')
+                                     for name in expected):
+            return members
+        time.sleep(1)
+    raise RuntimeError(f'members not ready: {members}')
+
+
+def up():
+    run('docker', 'network', 'create', '--subnet', SUBNET, NETWORK)
+    # 演练客户端所在的容器也接到这张网上(客户端从这里连各机器的写口、读口与库端口)
+    run('docker', 'network', 'connect', '--ip', RUNNER_ADDRESS, NETWORK, RUNNER)
+    with concurrent.futures.ThreadPoolExecutor(len(MACHINES)) as pool:
+        list(pool.map(start_machine, MACHINES))
+    archive = '/tmp/rwdrill-images.tar'
+    run('docker', 'save', '-o', archive, *INNER_IMAGES, timeout_seconds=1800)
+    with concurrent.futures.ThreadPoolExecutor(len(MACHINES)) as pool:
+        list(pool.map(lambda machine: load_images(machine, archive), MACHINES))
+    os.remove(archive)
+    authority, certificates = generate_certificates()
+    passwords = {'PT_REST_PASSWORD': password(), 'PT_SUPERUSER_PASSWORD': password(), 'PT_REPL_PASSWORD': password()}
+    for machine in MACHINES:
+        install_service(machine, machine_environment(machine, authority, certificates[machine], passwords))
+    STATE.write_text(json.dumps({'superuser_password': passwords['PT_SUPERUSER_PASSWORD'],
+                                 'rest_password': passwords['PT_REST_PASSWORD']}))
+    with concurrent.futures.ThreadPoolExecutor(len(VOTERS)) as pool:
+        list(pool.map(lambda machine: compose(machine, 'up', '-d', '--no-build', 'etcd'), VOTERS))
+    compose('m1', 'up', '-d', '--no-build', 'db', 'ha')
+    wait_members(['m1'])
+    for machine in ('m2', 'm3', 'm4'):
+        compose(machine, 'up', '-d', '--no-build', 'db', 'ha')
+    return wait_members(list(MACHINES))
+
+
+def down():
+    names = [machine_name(machine) for machine in MACHINES]
+    run('docker', 'rm', '-f', *names, check=False)
+    run('docker', 'volume', 'rm', *[f'{name}-docker' for name in names], check=False)
+    run('docker', 'network', 'disconnect', '-f', NETWORK, RUNNER, check=False)
+    run('docker', 'network', 'rm', NETWORK, check=False)
+
+
+# ---------------- 演练客户端 ----------------
+
+MONITOR = 'drill-monitor'
+LAG_THRESHOLD_BYTES = 16777216
+SAMPLE_INTERVAL_SECONDS = 0.1
+
+
+class Fleet:
+    """客户端视角:按机器地址连写口、读口与库端口;用库容器的主机名认出一次连接落在哪个成员。"""
+
+    def __init__(self):
+        self.password = load_state()['superuser_password']
+        self.hostnames = {}
+        self.lock = threading.Lock()
+
+    def connect(self, machine, port, application, timeout_seconds=4):
+        connection = psycopg2.connect(host=MACHINES[machine], port=port, user='supabase_admin', password=self.password,
+                                      dbname='postgres', connect_timeout=timeout_seconds, application_name=application)
+        connection.autocommit = True
+        return connection
+
+    def member_of(self, hostname):
+        with self.lock:
+            if hostname not in self.hostnames:
+                for machine in MACHINES:
+                    name = on_machine(machine, 'exec', 'pt-db', 'hostname', check=False, timeout_seconds=20).strip()
+                    if name:
+                        self.hostnames[name] = machine
+            return self.hostnames.get(hostname, hostname)
+
+    def sql(self, machine, query, parameters=None):
+        """直连某台机器的库端口(不经入口)。"""
+        connection = self.connect(machine, DB_PORT, MONITOR)
+        try:
+            cursor = connection.cursor()
+            cursor.execute(query, parameters)
+            return cursor.fetchall() if cursor.description else []
+        finally:
+            connection.close()
+
+    def landing(self, connection):
+        cursor = connection.cursor()
+        cursor.execute("select pg_read_file('/etc/hostname'), pg_is_in_recovery()")
+        hostname, in_recovery = cursor.fetchone()
+        return self.member_of(hostname.strip()), in_recovery
+
+
+def now():
+    return time.monotonic()
+
+
+def error_text(error):
+    return str(error).strip().splitlines()[0][:120] if str(error).strip() else type(error).__name__
+
+
+class Sampler(threading.Thread):
+    """每 100 毫秒新建一条连接读一次(读口)或写一行(写口),记录落在哪个成员、是否失败。"""
+
+    def __init__(self, fleet, machine, port, application, write=False):
+        super().__init__(daemon=True)
+        self.fleet, self.machine, self.port, self.application, self.write = fleet, machine, port, application, write
+        self.records = []
+        self.halt = threading.Event()
+
+    def run(self):
+        while not self.halt.is_set():
+            started = now()
+            member, in_recovery, error = None, None, None
+            try:
+                connection = self.fleet.connect(self.machine, self.port, self.application)
+                try:
+                    member, in_recovery = self.fleet.landing(connection)
+                    if self.write:
+                        connection.cursor().execute('insert into drill_writes(machine) values (%s)', (self.machine,))
+                finally:
+                    connection.close()
+            except Exception as failure:
+                error = error_text(failure)
+            self.records.append({'t': started, 'member': member, 'in_recovery': in_recovery, 'error': error})
+            self.halt.wait(max(0.0, SAMPLE_INTERVAL_SECONDS - (now() - started)))
+
+    def stop(self):
+        self.halt.set()
+        self.join(10)
+        return self.records
+
+
+class PoolWriter(threading.Thread):
+    """模拟服务的写池:几条长连接每 100 毫秒写一行,出错就丢掉连接重连。记下落到从库的次数。"""
+
+    def __init__(self, fleet, machine, connections=4):
+        super().__init__(daemon=True)
+        self.fleet, self.machine, self.size = fleet, machine, connections
+        self.records = []
+        self.halt = threading.Event()
+
+    def run(self):
+        pool = [None] * self.size
+        while not self.halt.is_set():
+            started = now()
+            for index in range(self.size):
+                error, member, in_recovery = None, None, None
+                try:
+                    if pool[index] is None:
+                        pool[index] = self.fleet.connect(self.machine, WRITE_PORT, 'drill-write')
+                    member, in_recovery = self.fleet.landing(pool[index])
+                    pool[index].cursor().execute('insert into drill_writes(machine) values (%s)', (self.machine,))
+                except Exception as failure:
+                    error = error_text(failure)
+                    try:
+                        pool[index].close()
+                    except Exception:
+                        pass
+                    pool[index] = None
+                self.records.append({'t': started, 'member': member, 'in_recovery': in_recovery, 'error': error})
+            self.halt.wait(max(0.0, SAMPLE_INTERVAL_SECONDS - (now() - started)))
+        for connection in pool:
+            if connection is not None:
+                connection.close()
+
+    def stop(self):
+        self.halt.set()
+        self.join(15)
+        return self.records
+
+
+class Held:
+    """一条长连接:记下落在哪个成员;每 200 毫秒问一次,记下第一次失败(被掐)的时刻。"""
+
+    def __init__(self, fleet, machine, port, application):
+        self.connection = fleet.connect(machine, port, application)
+        self.member, _ = fleet.landing(self.connection)
+        self.cut_at = None
+        self.halt = threading.Event()
+        self.thread = threading.Thread(target=self.watch, daemon=True)
+        self.thread.start()
+
+    def watch(self):
+        while not self.halt.is_set() and self.cut_at is None:
+            try:
+                self.connection.cursor().execute('select 1')
+            except Exception:
+                self.cut_at = now()
+            self.halt.wait(0.2)
+
+    def close(self):
+        self.halt.set()
+        self.thread.join(5)
+        try:
+            self.connection.close()
+        except Exception:
+            pass
+
+
+def hold(fleet, machine, port, count, application='drill-held-read'):
+    with concurrent.futures.ThreadPoolExecutor(min(count, 64)) as pool:
+        return list(pool.map(lambda _: Held(fleet, machine, port, application), range(count)))
+
+
+def summarize(records, origin):
+    """一组采样相对 origin 的统计:失败数、失败出现的时间窗、各成员落点次数。"""
+    failures = [round((row['t'] - origin) * 1000) for row in records if row['error']]
+    landed = {}
+    for row in records:
+        if row['member']:
+            landed[row['member']] = landed.get(row['member'], 0) + 1
+    return {'attempts': len(records), 'failures': len(failures),
+            'failure_window_ms': [min(failures), max(failures)] if failures else None, 'landed': landed,
+            'errors': sorted({row['error'] for row in records if row['error']})[:3]}
+
+
+def first_after(records, origin, predicate):
+    for row in records:
+        if row['t'] >= origin and predicate(row):
+            return round((row['t'] - origin) * 1000)
+    return None
+
+
+def patronictl(machine, *arguments, timeout_seconds=120):
+    return on_machine(machine, 'exec', '-u', 'postgres', 'pt-db', 'patronictl', '-c', '/etc/patroni/patroni.yml',
+                      *arguments, timeout_seconds=timeout_seconds)
+
+
+def roles():
+    members = wait_members(list(MACHINES))
+    leader = next(row['Member'] for row in members if row['Role'] == 'Leader')
+    return leader, [name for name in MACHINES if name != leader]
+
+
+def kill_postmaster(machine):
+    on_machine(machine, 'exec', 'pt-db', 'sh', '-c', 'kill -9 $(head -1 /var/lib/postgresql/data/postmaster.pid)')
+
+
+def entry_state(machine):
+    """入口统计:各后端里各成员的状态。"""
+    script = ('import socket,csv,io\ns=socket.socket(socket.AF_UNIX);s.connect("/tmp/haproxy.sock");s.sendall(b"show stat\\n")\n'
+              'd=b""\nwhile True:\n c=s.recv(65536)\n if not c: break\n d+=c\n'
+              'for x in csv.DictReader(io.StringIO(d.decode().lstrip("# "))):\n'
+              ' if x["svname"] not in ("FRONTEND","BACKEND"): print(x["pxname"],x["svname"],x["status"].split()[0],x["scur"])\n')
+    rows = on_machine(machine, 'exec', 'pt-ha', 'python3', '-c', script, check=False, timeout_seconds=20).splitlines()
+    return [row.split() for row in rows if row.strip()]
+
+
+def replica_lag_bytes(fleet, leader, member):
+    """主库当前位置减去该从库已回放的位置(字节)。"""
+    replayed = fleet.sql(member, 'select pg_last_wal_replay_lsn()::text')[0][0]
+    return int(fleet.sql(leader, 'select pg_wal_lsn_diff(pg_current_wal_lsn(), %s::pg_lsn)::bigint', (replayed,))[0][0])
+
+
+def fill_wal(fleet, leader, megabytes):
+    """在主库写入约 megabytes 兆字节(表在每个场景结束时清空)。"""
+    fleet.sql(leader, "insert into drill_fill(pad) select repeat(md5(random()::text), 32) from generate_series(1, %s)",
+              (megabytes * 1024,))
+
+
+def block_replication(machine, leader, blocked):
+    """在 machine 这台机器上断开(或恢复)它的库到主库库端口的流量:复制收不到新日志,从而落后。入口自己的连接不受影响。"""
+    address = on_machine(machine, 'inspect', 'pt-db', '--format', '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}').strip()
+    rule = ['-s', address, '-d', MACHINES[leader], '-p', 'tcp', '--dport', str(DB_PORT), '-j', 'REJECT', '--reject-with', 'tcp-reset']
+    run('docker', 'exec', machine_name(machine), 'iptables', '-I' if blocked else '-D', 'DOCKER-USER', *rule)
+    if blocked:
+        # 已建立的复制连接也要断,否则它照常收日志
+        Fleet().sql(leader, 'select pg_terminate_backend(pid) from pg_stat_replication where application_name = %s', (machine,))
+
+
+def prepare(fleet):
+    leader, _ = roles()
+    fleet.sql(leader, 'create table if not exists drill_writes(id bigserial primary key, at timestamptz default now(), machine text)')
+    fleet.sql(leader, 'create table if not exists drill_fill(id bigserial primary key, pad text)')
+    fleet.sql(leader, 'truncate drill_fill')
+
+
+def samplers(fleet, port=READ_PORT, application='drill-sampler-read', write=False):
+    threads = {machine: Sampler(fleet, machine, port, application, write) for machine in MACHINES}
+    for thread in threads.values():
+        thread.start()
+    return threads
+
+
+def stop_all(threads):
+    return {machine: thread.stop() for machine, thread in threads.items()}
+
+
+# ---------------- 场景 ----------------
+
+def scenario_primary_process_dead(fleet):
+    """1. 主库那台只杀数据库进程(选主组件不动):本机入口读口能不能 5 秒内判它下线、读连接退到别的从库。"""
+    leader, _ = roles()
+    held = hold(fleet, leader, READ_PORT, 4)
+    threads = samplers(fleet)
+    time.sleep(3)
+    killed = now()
+    kill_postmaster(leader)
+    evidence = []
+    for _ in range(6):
+        time.sleep(1)
+        evidence.append({'after_ms': round((now() - killed) * 1000),
+                         'db_port_via_host_address': on_machine(leader, 'exec', 'pt-ha', 'sh', '-c',
+                                                                f'timeout 2 nc -z {MACHINES[leader]} {DB_PORT} && echo open || echo closed',
+                                                                check=False).strip(),
+                         'postgres_ready': on_machine(leader, 'exec', 'pt-db', 'sh', '-c', 'pg_isready -h 127.0.0.1 -p 5432 >/dev/null && echo yes || echo no',
+                                                      check=False).strip(),
+                         'read_check': [row for row in entry_state(leader) if row[0] == f'read_check_{leader}']})
+    time.sleep(14)
+    records = stop_all(threads)
+    for connection in held:
+        connection.close()
+    restarted = wait_members(list(MACHINES))
+    own = records[leader]
+    return {'leader': leader, 'evidence': evidence,
+            'own': {**summarize(own, killed),
+                    'first_other_member_ms': first_after(own, killed, lambda row: row['member'] not in (None, leader))},
+            'others': {machine: summarize(rows, killed) for machine, rows in records.items() if machine != leader},
+            'held_cut_ms': [round((row.cut_at - killed) * 1000) if row.cut_at else None for row in held],
+            'leader_after': next(row['Member'] for row in restarted if row['Role'] == 'Leader')}
+
+
+def recovery_case(fleet, local, degrade, restore, ready, description):
+    """本机从库不合格 -> 恢复:新读连接何时离开 / 回到本机;本机上的旧读连接是否被掐;恢复后备用成员上的旧连接是否留着。"""
+    held_local = hold(fleet, local, READ_PORT, 6)
+    sampler = Sampler(fleet, local, READ_PORT, 'drill-sampler-read')
+    sampler.start()
+    time.sleep(2)
+    degraded_at = now()
+    detail = degrade(sampler)
+    left_ms = None
+    while now() - degraded_at < 60:
+        left_ms = first_after(sampler.records, degraded_at, lambda row: row['member'] not in (None, local))
+        if left_ms is not None:
+            break
+        time.sleep(0.2)
+    time.sleep(3)
+    held_backup = hold(fleet, local, READ_PORT, 6) if left_ms is not None else []
+    restored_at = now()
+    restore()
+    ready()
+    back_ms = None
+    while now() - restored_at < 120:
+        back_ms = first_after(sampler.records, restored_at, lambda row: row['member'] == local)
+        if back_ms is not None:
+            break
+        time.sleep(0.2)
+    time.sleep(10)
+    records = sampler.stop()
+    result = {'case': description, 'detail': detail, 'left_local_after_ms': left_ms,
+              'held_local_landed': sorted({row.member for row in held_local}),
+              'held_local_cut_ms': [round((row.cut_at - degraded_at) * 1000) if row.cut_at else None for row in held_local],
+              'held_backup_landed': sorted(row.member for row in held_backup),
+              'held_backup_cut_after_recovery': sum(1 for row in held_backup if row.cut_at and row.cut_at >= restored_at),
+              'back_to_local_after_restore_ms': back_ms,
+              'during': summarize([row for row in records if degraded_at <= row['t'] < restored_at], degraded_at),
+              'after_restore': summarize([row for row in records if row['t'] >= restored_at], restored_at)}
+    for connection in held_local + held_backup:
+        connection.close()
+    return result
+
+
+def scenario_local_replica(fleet):
+    """3. 本机从库:停容器;暂停回放 + 持续写入;断开复制 + 持续写入。"""
+    leader, replicas = roles()
+    local = replicas[0]
+    results = []
+    results.append(recovery_case(
+        fleet, local, lambda sampler: on_machine(local, 'stop', 'pt-db', timeout_seconds=120) and None,
+        lambda: on_machine(local, 'start', 'pt-db'), lambda: wait_members(list(MACHINES)), 'stop_local_replica_container'))
+
+    def lag_until(blocking):
+        def degrade(sampler):
+            if blocking:
+                block_replication(local, leader, True)
+            else:
+                fleet.sql(local, 'select pg_wal_replay_pause()')
+            crossed = None
+            started = now()
+            # 先写到超过阈值(每次 4 兆字节,总量有上限),之后每 0.5 秒写 1 兆字节保持主库位置前进,最多再等 40 秒
+            while crossed is None and now() - started < 120:
+                fill_wal(fleet, leader, 4)
+                if replica_lag_bytes(fleet, leader, local) > LAG_THRESHOLD_BYTES:
+                    crossed = round((now() - started) * 1000)
+            while crossed is not None and now() - started < crossed / 1000 + 40:
+                if first_after(sampler.records, started, lambda row: row['member'] not in (None, local)) is not None:
+                    break
+                fill_wal(fleet, leader, 1)
+                time.sleep(0.5)
+            return {'lag_crossed_threshold_ms': crossed, 'lag_bytes_last': replica_lag_bytes(fleet, leader, local)}
+        return degrade
+
+    def lag_restore(blocking):
+        def restore():
+            if blocking:
+                block_replication(local, leader, False)
+            else:
+                fleet.sql(local, 'select pg_wal_replay_resume()')
+            fleet.sql(leader, 'truncate drill_fill')
+        return restore
+
+    for blocking, name in ((False, 'pause_replay_and_write'), (True, 'block_replication_and_write')):
+        results.append(recovery_case(fleet, local, lag_until(blocking), lag_restore(blocking),
+                                     lambda: wait_members(list(MACHINES)), name))
+    return {'leader': leader, 'local': local, 'cases': results}
+
+
+def cgroup_memory(machine):
+    """入口容器的内存:当前值与峰值(字节)。"""
+    values = on_machine(machine, 'exec', 'pt-ha', 'sh', '-c', 'cat /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.peak',
+                        check=False).split()
+    return [int(value) for value in values]
+
+
+def watch_backends(member, present, started, timeout_seconds=120):
+    """各入口里 member 的三类后端(写口、读口、读口检查)何时一起出现(present)或一起消失;返回每台入口相对 started 的毫秒数。"""
+    result = {}
+
+    def watch(machine):
+        while now() - started < timeout_seconds:
+            rows = [row for row in entry_state(machine) if row[1] == member]
+            groups = sorted(row[0] for row in rows)
+            if present and len(groups) == 3:
+                return machine, {'ms': round((now() - started) * 1000), 'backends': groups}
+            if not present and not groups:
+                return machine, {'ms': round((now() - started) * 1000), 'backends': groups}
+            if 0 < len(groups) < 3:
+                result.setdefault(machine, {})['partial_seen'] = groups
+            time.sleep(0.3)
+        return machine, {'ms': None}
+
+    machines = [machine for machine in MACHINES if machine != member]
+    with concurrent.futures.ThreadPoolExecutor(len(machines)) as pool:
+        for machine, row in pool.map(watch, machines):
+            result[machine] = {**result.get(machine, {}), **row}
+    return result
+
+
+def held_cut_summary(held, origin):
+    cut = [round((row.cut_at - origin) * 1000) for row in held if row.cut_at]
+    return {'held': len(held), 'cut': len(cut), 'cut_ms_range': [min(cut), max(cut)] if cut else None}
+
+
+def scenario_members_change(fleet):
+    """2. 去掉一个成员再加回来:各入口里它的写口后端、读口成员、读口检查后端是否同步消失/出现;入口重载时已建连接、入口内存。"""
+    leader, replicas = roles()
+    member = 'm4' if 'm4' != leader else replicas[0]
+    watcher = next(machine for machine in MACHINES if machine not in (member, leader))
+    results = {'member': member, 'held_on': watcher}
+    for phase, action, present in (('remove', lambda: on_machine(member, 'stop', 'pt-db', timeout_seconds=120), False),
+                                   ('add', lambda: on_machine(member, 'start', 'pt-db'), True)):
+        held = hold(fleet, watcher, READ_PORT, 100) + hold(fleet, watcher, WRITE_PORT, 100, 'drill-held-write')
+        read = Sampler(fleet, watcher, READ_PORT, 'drill-sampler-read')
+        write = Sampler(fleet, watcher, WRITE_PORT, 'drill-write', write=True)
+        read.start()
+        write.start()
+        memory_before = cgroup_memory(watcher)
+        started = now()
+        action()
+        backends = watch_backends(member, present, started)
+        changed = started + (backends[watcher]['ms'] or 0) / 1000
+        time.sleep(max(0.0, changed + 40 - now()))
+        results[phase] = {'backends': backends, 'held_cut_after_change': held_cut_summary(held, changed),
+                          'new_read_after_change': summarize([row for row in read.stop() if row['t'] >= changed - 1], changed),
+                          'new_write_after_change': summarize([row for row in write.stop() if row['t'] >= changed - 1], changed),
+                          'entry_memory_before': memory_before, 'entry_memory_after': cgroup_memory(watcher)}
+        for connection in held:
+            connection.close()
+    wait_members(list(MACHINES))
+    return results
+
+
+def scenario_primary_container_down(fleet):
+    """4. 主库整个容器停 60 秒:各组读口的失败;主库那组读口多少秒退到别的从库。"""
+    leader, _ = roles()
+    threads = samplers(fleet)
+    time.sleep(3)
+    stopped = now()
+    on_machine(leader, 'stop', 'pt-db', timeout_seconds=120)
+    time.sleep(max(0.0, 60 - (now() - stopped)))
+    records = stop_all(threads)
+    new_leader = next(row['Member'] for row in wait_members([name for name in MACHINES if name != leader])
+                      if row['Role'] == 'Leader')
+    on_machine(leader, 'start', 'pt-db')
+    wait_members(list(MACHINES))
+    own = records[leader]
+    return {'leader': leader, 'new_leader': new_leader,
+            'own': {**summarize(own, stopped),
+                    'first_other_member_ms': first_after(own, stopped, lambda row: row['member'] not in (None, leader))},
+            'others': {machine: summarize(rows, stopped) for machine, rows in records.items() if machine != leader}}
+
+
+NON_READ_CLIENTS = ("select coalesce(array_agg(application_name), '{}') from pg_stat_activity where backend_type = 'client backend' "
+                    "and pid <> pg_backend_pid() and application_name not like '%%-read' and application_name not like 'Patroni%%' "
+                    "and application_name <> %s")
+
+
+def replica_non_read_clients(fleet, replicas, seconds=10):
+    """切换后 seconds 秒内,每 0.5 秒数一次各从库上没标「读」的客户连接;返回每台的最大数与见到的连接名。"""
+    worst = {machine: {'max': 0, 'names': []} for machine in replicas}
+    started = now()
+    while now() - started < seconds:
+        for machine in replicas:
+            try:
+                names = fleet.sql(machine, NON_READ_CLIENTS, (MONITOR,))[0][0]
+            except Exception as failure:
+                worst[machine]['error'] = error_text(failure)
+                continue
+            if len(names) > worst[machine]['max']:
+                worst[machine] = {'max': len(names), 'names': sorted(set(names))}
+        time.sleep(0.5)
+    return worst
+
+
+def traffic(fleet):
+    return {'read': samplers(fleet), 'write_new': samplers(fleet, WRITE_PORT, 'drill-write', write=True),
+            'write_pool': {machine: PoolWriter(fleet, machine) for machine in MACHINES}}
+
+
+def start_pools(load):
+    for thread in load['write_pool'].values():
+        thread.start()
+
+
+def stop_traffic(load):
+    return {'read': stop_all(load['read']), 'write_new': stop_all(load['write_new']),
+            'write_pool': {machine: thread.stop() for machine, thread in load['write_pool'].items()}}
+
+
+def cycle_report(records, windows):
+    """按每次切换的时间窗切分采样:每台机器的读失败数与失败时间窗;写入落到从库的次数与写失败。"""
+    cycles = []
+    for index, window in enumerate(windows):
+        begin, end = window['t'], windows[index + 1]['t'] if index + 1 < len(windows) else float('inf')
+        row = {key: value for key, value in window.items() if key != 't'}
+        for kind in ('read', 'write_new', 'write_pool'):
+            row[kind] = {}
+            for machine, rows in records[kind].items():
+                part = [record for record in rows if begin <= record['t'] < end]
+                summary = summarize(part, begin)
+                summary['landed_on_replica'] = sum(1 for record in part if record['in_recovery'])
+                row[kind][machine] = {key: summary[key] for key in ('attempts', 'failures', 'failure_window_ms', 'landed_on_replica', 'errors')}
+        cycles.append(row)
+    return cycles
+
+
+def scenario_switchovers(fleet, cycles=20):
+    """5a. 计划切主 20 次:读口每 100 毫秒一读、写口持续新建连接加写池长连接;切换后 10 秒内各从库没标「读」的客户连接数。"""
+    load = traffic(fleet)
+    start_pools(load)
+    time.sleep(3)
+    windows = []
+    for _ in range(cycles):
+        leader, replicas = roles()
+        candidate = replicas[len(windows) % len(replicas)]
+        started = now()
+        output = patronictl(candidate, 'switchover', '--leader', leader, '--candidate', candidate, '--force')
+        returned_ms = round((now() - started) * 1000)
+        clients = replica_non_read_clients(fleet, [name for name in MACHINES if name != candidate])
+        windows.append({'t': started, 'old': leader, 'new': candidate, 'command_ms': returned_ms,
+                        'command_ok': 'Successfully switched' in output, 'replica_non_read_clients': clients})
+        wait_members(list(MACHINES))
+        time.sleep(2)
+    time.sleep(3)
+    return {'cycles': cycle_report(stop_traffic(load), windows)}
+
+
+def scenario_forced_failovers(fleet, cycles=3):
+    """5b. 强制切换:主库那台机器突然从网络上消失(进程都还在),等新主产生,10 秒后接回。"""
+    load = traffic(fleet)
+    start_pools(load)
+    time.sleep(3)
+    windows = []
+    for _ in range(cycles):
+        leader, _ = roles()
+        started = now()
+        run('docker', 'network', 'disconnect', NETWORK, machine_name(leader))
+        new_leader, elected_ms = None, None
+        while now() - started < 120 and new_leader is None:
+            for machine in MACHINES:
+                if machine == leader:
+                    continue
+                rows = patroni_members(machine)
+                leaders = [row['Member'] for row in rows if row['Role'] == 'Leader' and row['State'] == 'running']
+                if leaders and leaders[0] != leader:
+                    new_leader, elected_ms = leaders[0], round((now() - started) * 1000)
+                break
+            time.sleep(0.5)
+        clients = replica_non_read_clients(fleet, [name for name in MACHINES if name not in (leader, new_leader)])
+        run('docker', 'network', 'connect', '--ip', MACHINES[leader], NETWORK, machine_name(leader))
+        rejoined = now()
+        wait_members(list(MACHINES))
+        old_clients = replica_non_read_clients(fleet, [leader], seconds=5)
+        windows.append({'t': started, 'old': leader, 'new': new_leader, 'elected_ms': elected_ms,
+                        'old_rejoined_ms': round((now() - rejoined) * 1000),
+                        'replica_non_read_clients': clients, 'old_primary_non_read_clients_after_rejoin': old_clients})
+        time.sleep(3)
+    time.sleep(3)
+    return {'cycles': cycle_report(stop_traffic(load), windows)}
+
+
+def scenario_voters_down(fleet):
+    """6a. 投票组(三台 etcd)全停 60 秒:读口照常否。"""
+    threads = samplers(fleet)
+    write = samplers(fleet, WRITE_PORT, 'drill-write', write=True)
+    time.sleep(3)
+    stopped = now()
+    for machine in VOTERS:
+        on_machine(machine, 'stop', 'pt-etcd')
+    time.sleep(60)
+    started = now()
+    for machine in VOTERS:
+        on_machine(machine, 'start', 'pt-etcd')
+    time.sleep(15)
+    read, written = stop_all(threads), stop_all(write)
+    wait_members(list(MACHINES))
+    return {'down_seconds': round(started - stopped),
+            'read': {machine: summarize([row for row in rows if row['t'] < started], stopped) for machine, rows in read.items()},
+            'write': {machine: summarize([row for row in rows if row['t'] < started], stopped) for machine, rows in written.items()},
+            'read_after_restart': {machine: summarize([row for row in rows if row['t'] >= started], started)
+                                   for machine, rows in read.items()}}
+
+
+def scenario_local_rebuild(fleet):
+    """6b. 本机库重建(reinit)期间:本机读口退到别的成员否。"""
+    _, replicas = roles()
+    local = replicas[-1]
+    sampler = Sampler(fleet, local, READ_PORT, 'drill-sampler-read')
+    sampler.start()
+    time.sleep(3)
+    started = now()
+    patronictl(local, 'reinit', 'supabase-main', local, '--force', '--wait', timeout_seconds=600)
+    finished = now()
+    time.sleep(10)
+    records = sampler.stop()
+    wait_members(list(MACHINES))
+    during = [row for row in records if started <= row['t'] < finished]
+    return {'local': local, 'rebuild_ms': round((finished - started) * 1000), 'during': summarize(during, started),
+            'first_other_member_ms': first_after(records, started, lambda row: row['member'] not in (None, local)),
+            'after': summarize([row for row in records if row['t'] >= finished], finished)}
+
+
+def scenario_connection_limits(fleet, per_entry=400):
+    """7. 三台从库同时落后,四台入口的读口都退到主库:主库上的读连接不超过 4 x 270;超出的连接在入口排队约 3 秒后被关。"""
+    leader, replicas = roles()
+    for machine in replicas:
+        block_replication(machine, leader, True)
+    started = now()
+    while now() - started < 120:
+        fill_wal(fleet, leader, 1)
+        if all(replica_lag_bytes(fleet, leader, machine) > LAG_THRESHOLD_BYTES for machine in replicas):
+            break
+    only_primary_ms = None
+    while now() - started < 120:
+        fill_wal(fleet, leader, 1)
+        states = {machine: {row[1] for row in entry_state(machine) if row[0] == 'pg_read' and row[2] == 'UP'} for machine in MACHINES}
+        if all(members == {leader} for members in states.values()):
+            only_primary_ms = round((now() - started) * 1000)
+            break
+        time.sleep(0.5)
+    outcomes = {machine: [] for machine in MACHINES}
+    opened = []
+    lock = threading.Lock()
+
+    def attempt(machine):
+        begun = now()
+        try:
+            connection = fleet.connect(machine, READ_PORT, 'drill-limit-read', timeout_seconds=15)
+            member, _ = fleet.landing(connection)
+            with lock:
+                opened.append(connection)
+            return machine, {'ok': True, 'member': member, 'ms': round((now() - begun) * 1000)}
+        except Exception as failure:
+            return machine, {'ok': False, 'ms': round((now() - begun) * 1000), 'error': error_text(failure)}
+
+    with concurrent.futures.ThreadPoolExecutor(len(MACHINES) * per_entry) as pool:
+        for machine, outcome in pool.map(attempt, [machine for machine in MACHINES for _ in range(per_entry)]):
+            outcomes[machine].append(outcome)
+    on_primary = fleet.sql(leader, "select count(*) from pg_stat_activity where application_name = 'drill-limit-read'")[0][0]
+    total_on_primary = fleet.sql(leader, "select count(*) from pg_stat_activity where backend_type = 'client backend'")[0][0]
+    for connection in opened:
+        connection.close()
+    for machine in replicas:
+        block_replication(machine, leader, False)
+    fleet.sql(leader, 'truncate drill_fill')
+    wait_members(list(MACHINES))
+    report = {}
+    for machine, rows in outcomes.items():
+        refused = sorted(row['ms'] for row in rows if not row['ok'])
+        report[machine] = {'opened': sum(1 for row in rows if row['ok']),
+                           'landed': sorted({row['member'] for row in rows if row['ok']}),
+                           'refused': len(refused), 'refused_ms_range': [refused[0], refused[-1]] if refused else None,
+                           'refused_errors': sorted({row['error'] for row in rows if not row['ok']})[:2]}
+    return {'leader': leader, 'only_primary_after_ms': only_primary_ms, 'per_entry_attempts': per_entry,
+            'read_sessions_on_primary': on_primary, 'client_sessions_on_primary': total_on_primary, 'entries': report}
+
+
+def scenario_probe_logging(fleet):
+    """8. 线上同款日志设置下(本仓 patroni.yml 的值),四台入口的探活在每份库的日志里一分钟产生多少行。
+    库日志走容器标准错误;按行首的来源地址分:入口探活来自机器地址(别的机器的入口)或本机网桥网关(本机入口经端口转发程序)。"""
+    names = ('log_min_messages', 'log_connections', 'log_disconnections', 'logging_collector', 'log_destination')
+    settings = {machine: dict(fleet.sql(machine, 'select name, setting from pg_settings where name = any(%s)', (list(names),)))
+                for machine in MACHINES}
+    since = {machine: on_machine(machine, 'exec', 'pt-db', 'date', '-u', '+%Y-%m-%dT%H:%M:%SZ').strip() for machine in MACHINES}
+    time.sleep(60)
+    entry_sources = set(MACHINES.values())
+    lines = {}
+    for machine in MACHINES:
+        gateway = on_machine(machine, 'network', 'inspect', 'patroni-fixed', '--format', '{{(index .IPAM.Config 0).Gateway}}').strip()
+        # 容器重启过之后,这里的 dockerd 读日志(--since / 大 --tail)会漏掉重启后的行,所以直接读容器的日志文件
+        path = on_machine(machine, 'inspect', 'pt-db', '--format', '{{.LogPath}}').strip()
+        entries, broken = [], 0
+        for line in run('docker', 'exec', machine_name(machine), 'tail', '-n', '20000', path).splitlines():
+            try:
+                entries.append(json.loads(line))
+            except ValueError:
+                broken += 1
+        window = [entry['log'].rstrip('\n') for entry in entries if entry['time'][:19] >= since[machine][:19]]
+        postgres = [line for line in window if ' UTC [' in line]
+        from_entries = [line for line in postgres if line.split(' ', 1)[0] in entry_sources | {gateway}]
+        lines[machine] = {'container_log_lines_60s': len(window), 'unreadable_log_records': broken, 'postgres_lines_60s': len(postgres),
+                          'postgres_lines_from_entries_60s': len(from_entries), 'samples_from_entries': from_entries[:3],
+                          'other_postgres_samples': sorted({line.split('] ', 1)[-1] for line in postgres if line not in from_entries})[:3]}
+    return {'settings': settings, 'lines': lines}
+
+
+SCENARIOS = {
+    'primary_process_dead': scenario_primary_process_dead,
+    'local_replica': scenario_local_replica,
+    'members_change': scenario_members_change,
+    'primary_container_down': scenario_primary_container_down,
+    'switchovers': scenario_switchovers,
+    'forced_failovers': scenario_forced_failovers,
+    'voters_down': scenario_voters_down,
+    'local_rebuild': scenario_local_rebuild,
+    'connection_limits': scenario_connection_limits,
+    'probe_logging': scenario_probe_logging,
+}
+
+
+def main():
+    command = sys.argv[1]
+    if command == 'up':
+        print(json.dumps(up()))
+    elif command == 'down':
+        down()
+    elif command == 'members':
+        print(json.dumps(patroni_members(sys.argv[2] if len(sys.argv) > 2 else 'm1')))
+    else:
+        fleet = Fleet()
+        prepare(fleet)
+        results = {name: SCENARIOS[name](fleet) for name in sys.argv[1:]}
+        print(json.dumps(results, ensure_ascii=False))
+
+
+if __name__ == '__main__':
+    main()
