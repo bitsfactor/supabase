@@ -85,18 +85,75 @@ class PatroniTests(unittest.TestCase):
         self.assertIn('server legacy {{getenv "ENTRY_BACKUP"}} backup', template)
 
     def test_entry_refuses_to_start_without_its_read_parameters(self):
+        names = ('ENTRY_READ_PORT', 'ENTRY_LOCAL_MEMBER', 'ENTRY_READ_LAG_BYTES', 'ENTRY_LOCAL_ADDRESS', 'ENTRY_LOCAL_DB_PORT',
+                 'ENTRY_LOCAL_API_PORT')
         complete = {'PATH': os.environ['PATH'], 'PT_ETCD_HOSTS': '192.0.2.2:2379', 'ENTRY_READ_PORT': '5001',
-                    'ENTRY_LOCAL_MEMBER': 'fixture', 'ENTRY_READ_LAG_BYTES': '16777216'}
-        cases = [{key: value for key, value in complete.items() if key != name}
-                 for name in ('ENTRY_READ_PORT', 'ENTRY_LOCAL_MEMBER', 'ENTRY_READ_LAG_BYTES')]
+                    'ENTRY_LOCAL_MEMBER': 'fixture', 'ENTRY_READ_LAG_BYTES': '16777216', 'ENTRY_LOCAL_ADDRESS': '10.254.240.14',
+                    'ENTRY_LOCAL_DB_PORT': '5432', 'ENTRY_LOCAL_API_PORT': '8008'}
+        cases = [{key: value for key, value in complete.items() if key != name} for name in names]
         cases += [{**complete, 'ENTRY_READ_LAG_BYTES': '16MB'}, {**complete, 'ENTRY_READ_PORT': '50o1'},
-                  {**complete, 'ENTRY_LOCAL_MEMBER': ''}]
+                  {**complete, 'ENTRY_LOCAL_MEMBER': ''}, {**complete, 'ENTRY_LOCAL_DB_PORT': '54x2'},
+                  {**complete, 'ENTRY_LOCAL_ADDRESS': 'pt-db'}]
         for environment in cases:
             with self.subTest(environment=environment):
                 result = subprocess.run(['sh', str(PATRONI / 'ha-entrypoint.sh')], env=environment,
                                         capture_output=True, text=True, timeout=10)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertRegex(result.stderr, 'ENTRY_READ_PORT|ENTRY_LOCAL_MEMBER|ENTRY_READ_LAG_BYTES')
+                self.assertRegex(result.stderr, '|'.join(names))
+
+    def test_entry_reload_only_for_new_or_changed_members(self):
+        entry = load_module('entry_startup_state_reload', PATRONI / 'ha-startup-state.py')
+
+        def configuration(members, lag='16777216'):
+            primary = ''.join(f'    server {name} {address} check port 8008\n' for name, address in members.items())
+            read = ''.join(f'    server {name} {address} track read_check_{name}/{name}\n' for name, address in members.items())
+            checks = ''.join(f'backend read_check_{name}\n    tcp-check connect port {address.split(":")[1]} linger\n'
+                             f'    tcp-check send "GET /read-only?lag={lag} HTTP/1.0\\r\\n\\r\\n"\n'
+                             f'    server {name} {address} check port 8008 inter 1s\n' for name, address in members.items())
+            return (f'global\n    maxconn 4800\nlisten pg_primary\n    bind *:5000\n# BEGIN-SERVERS\n{primary}# END-SERVERS\n'
+                    f'listen pg_read\n    bind *:5001\n# BEGIN-SERVERS\n{read}# END-SERVERS\n# BEGIN-SERVERS\n{checks}# END-SERVERS\n')
+
+        running = configuration({'m1': '10.254.240.14:5432', 'm2': '192.0.2.2:5433', 'm3': '192.0.2.3:5433'})
+        cases = [
+            ('identical', {'m1': '10.254.240.14:5432', 'm2': '192.0.2.2:5433', 'm3': '192.0.2.3:5433'}, '16777216', False),
+            ('member_missing', {'m1': '10.254.240.14:5432', 'm3': '192.0.2.3:5433'}, '16777216', False),
+            ('all_others_missing', {'m1': '10.254.240.14:5432'}, '16777216', False),
+            ('member_added', {'m1': '10.254.240.14:5432', 'm2': '192.0.2.2:5433', 'm3': '192.0.2.3:5433',
+                              'm4': '192.0.2.4:5433'}, '16777216', True),
+            ('one_missing_one_added', {'m1': '10.254.240.14:5432', 'm2': '192.0.2.2:5433', 'm4': '192.0.2.4:5433'},
+             '16777216', True),
+            ('address_changed', {'m1': '10.254.240.14:5432', 'm2': '192.0.2.9:5433', 'm3': '192.0.2.3:5433'}, '16777216', True),
+            ('parameter_changed', {'m1': '10.254.240.14:5432', 'm2': '192.0.2.2:5433', 'm3': '192.0.2.3:5433'}, '33554432', True),
+        ]
+        for name, members, lag, expected in cases:
+            with self.subTest(case=name):
+                self.assertIs(entry.needs_reload(running, configuration(members, lag)), expected)
+        self.assertTrue(entry.needs_reload(running, running.replace('maxconn 4800', 'maxconn 5000')))
+
+    def test_entry_reload_keeps_known_backend_states(self):
+        entry = load_module('entry_startup_state_carry', PATRONI / 'ha-startup-state.py')
+        configuration = ('listen pg_primary\n    server m1 10.254.240.14:5432 check port 8008\n'
+                         '    server m2 192.0.2.2:5433 check port 8008\n    server m4 192.0.2.4:5433 check port 8008\n'
+                         'listen pg_read\n    server m1 10.254.240.14:5432 track read_check_m1/m1\n'
+                         'backend read_check_m1\n    server m1 10.254.240.14:5432 check port 8008\n')
+        # 运行中:m1 写口在线、m2 写口下线、m3 已从登记消失;m2 的地址在新配置里没变,m1 读口检查在线
+        running = entry.running_rows(
+            '1\n# be_id be_name ...\n'
+            '3 pg_primary 1 m1 10.254.240.14 2 0 1 1 120 15 3 4 6 0 0 0 - 5432 - 0 8008 - - 0\n'
+            '3 pg_primary 2 m2 192.0.2.2 0 0 1 1 7 15 1 0 6 0 0 0 - 5433 - 0 8008 - - 0\n'
+            '3 pg_primary 3 m3 192.0.2.3 2 0 1 1 9 15 3 4 6 0 0 0 - 5433 - 0 8008 - - 0\n'
+            '5 read_check_m1 1 m1 10.254.240.14 2 0 1 1 30 15 3 4 6 0 0 0 - 5432 - 0 8008 - - 0\n')
+        rows = {tuple(row.split()[1:4:2]): row.split() for row in entry.render_state(configuration, running).splitlines()[2:]}
+        self.assertEqual(sorted(rows), [('pg_primary', 'm1'), ('pg_primary', 'm2'), ('pg_primary', 'm4'), ('read_check_m1', 'm1')])
+        self.assertEqual(rows[('pg_primary', 'm1')][5], '2')
+        self.assertEqual(rows[('read_check_m1', 'm1')][5], '2')
+        self.assertEqual(rows[('pg_primary', 'm2')][5], '0')
+        # 新出现的成员从下线起步;地址变了的同名成员也一样
+        self.assertEqual(rows[('pg_primary', 'm4')][5:15], ['0', '0', '1', '1', '0', '1', '0', '0', '6', '0'])
+        moved = entry.render_state(configuration.replace('10.254.240.14:5432', '10.254.240.13:5432'), running)
+        self.assertTrue(all(row.split()[5] == '0' for row in moved.splitlines()[2:] if row.split()[3] == 'm1'))
+        # 首次启动(没有运行状态)全部下线起步
+        self.assertTrue(all(row.split()[5] == '0' for row in entry.render_state(configuration).splitlines()[2:]))
 
     def test_service_configuration_isolates_rehearsal_with_unchanged_defaults(self):
         manifest = yaml.safe_load((ROOT / '.deploy.patroni.yaml').read_text())

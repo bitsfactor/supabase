@@ -19,10 +19,12 @@ services:
       - data:/var/lib/postgresql/data
       - db-config:/etc/postgresql-custom
       - pt-tls:/tls:ro
-    networks: {sbx: {ipv4_address: "${SBX_DB_IP}"}}
+    networks: !override {sbx: {ipv4_address: "${SBX_DB_IP}"}}
   ha:
     container_name: pt-ha-${SBX_M}
     ports: !reset []
+    environment:
+      ENTRY_LOCAL_ADDRESS: ${SBX_DB_IP}
     networks: {sbx: {ipv4_address: "${SBX_HA_IP}"}}
   guard:
     container_name: pt-guard-${SBX_M}

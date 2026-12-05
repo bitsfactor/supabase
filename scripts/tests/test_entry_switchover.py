@@ -37,8 +37,11 @@ def entry_configuration(local='m1', write_port=5000, read_port=5001, stats_port=
     """用 confd 同款 Go 模板引擎渲染真实入口模板(成员表与启动参数同入口容器);只去掉检查口的证书项(假成员不带 TLS),另开一个本机统计口供演练读状态。"""
     members = {name: {'conn_url': f'postgres://127.0.0.1:{port}/postgres', 'api_url': f'http://127.0.0.1:{check}/patroni'}
                for name, port, check in MEMBERS}
+    # 假成员都在本机回环地址上,本机成员的「库容器地址与容器内端口」就是它自己的地址与端口
+    _, local_port, local_check = next(member for member in MEMBERS if member[0] == local)
     environment = {**os.environ, 'ENTRY_PORT': str(write_port), 'ENTRY_READ_PORT': str(read_port),
-                   'ENTRY_READ_LAG_BYTES': str(LAG_THRESHOLD_BYTES), 'ENTRY_LOCAL_MEMBER': local, 'ENTRY_BACKUP': ''}
+                   'ENTRY_READ_LAG_BYTES': str(LAG_THRESHOLD_BYTES), 'ENTRY_LOCAL_MEMBER': local, 'ENTRY_BACKUP': '',
+                   'ENTRY_LOCAL_ADDRESS': '127.0.0.1', 'ENTRY_LOCAL_DB_PORT': str(local_port), 'ENTRY_LOCAL_API_PORT': str(local_check)}
     configuration = subprocess.run(['go', 'run', str(RENDERER), str(PATRONI / 'confd/templates/haproxy.tmpl'), json.dumps(members)],
                                    check=True, capture_output=True, text=True, env=environment, timeout=300).stdout
     configuration = configuration.replace(' check-ssl verify required ca-file /tls/ca.crt crt /tls/node.pem', '')

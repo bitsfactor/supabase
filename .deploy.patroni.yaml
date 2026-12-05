@@ -22,6 +22,11 @@ config_schema:
     type: text
     default: 10.254.240.0/28
     help: 换装前核对全部现存网络和宿主路由；不删除或重配已有网络
+  - key: PT_DB_ADDRESS
+    label: 库容器在独立子网里的固定地址
+    type: text
+    default: 10.254.240.14
+    help: 必须在独立容器子网内;本机库入口连本机库走这个地址(不经发布端口)。改子网时一起改
   # ---- 服务级(所有库机器相同) ----
   - key: PT_SCOPE
     label: Patroni 集群名

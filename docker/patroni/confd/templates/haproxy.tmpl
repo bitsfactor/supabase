@@ -3,8 +3,13 @@
 #   读口:每秒对每个成员查两步,都过才合格:它的数据库端口连得上;它的 /read-only?lag=<字节> 答 200
 #         (主库答可用;从库落后超过阈值答不可用;主库停了从库仍答可用)。头一步兜住「数据库进程挂了、选主组件仍持有主身份照答可用」。
 #         首选本机成员,本机不合格时在其余合格成员间分摊。读口不判谁是主。
+# 本机成员一律连库容器在固定网络上的地址与容器内端口:经本机发布端口会由端口转发程序代接,库死了也「连得上」,
+# 入口既判不出本机库挂了,也不会换一台重试。其余成员用登记的机器地址。不用容器名:库容器不在时名字解析不了,入口会起不来。
 # 连接上限按全舰队算(四台入口的读口全退到一份库上:4 x 270 + 写连接现用量 <= 每份库上限的 70%):
 # 写口 4000;读口每成员 270、合计 800;入口台数或写连接用量变了要重算。
+# BEGIN-TEMPLATE 一个成员的连接地址只在这里取,写口、读口、读口检查三处共用。part:address = 地址:库端口,db_port,api_port。
+{{define "member"}}{{if eq (base .member.Key) (getenv "ENTRY_LOCAL_MEMBER")}}{{template "member_part" (map "host" (getenv "ENTRY_LOCAL_ADDRESS") "db_port" (getenv "ENTRY_LOCAL_DB_PORT") "api_port" (getenv "ENTRY_LOCAL_API_PORT") "part" .part)}}{{else}}{{$registered := json .member.Value}}{{$database := split (index (split $registered.conn_url "/") 2) ":"}}{{template "member_part" (map "host" (index $database 0) "db_port" (index $database 1) "api_port" (index (split (index (split $registered.api_url "/") 2) ":") 1) "part" .part)}}{{end}}{{end}}{{define "member_part"}}{{if eq .part "address"}}{{.host}}:{{.db_port}}{{else}}{{index . .part}}{{end}}{{end}}
+# END-TEMPLATE
 global
     maxconn 4800
     server-state-file /tmp/primary-startup.state
@@ -36,7 +41,7 @@ listen pg_primary
     # 首次提升后新主上线即关闭旧主备用会话,避免长连接继续写入旧时间线。
     default-server inter 1s fall 2 rise 2 on-marked-down shutdown-sessions on-marked-up shutdown-backup-sessions check-ssl verify required ca-file /tls/ca.crt crt /tls/node.pem
 # BEGIN-SERVERS
-{{range gets "/members/*"}}{{$d := json .Value}}    server {{base .Key}} {{index (split (index (split $d.conn_url "/") 2) ":") 0}}:{{index (split (index (split $d.conn_url "/") 2) ":") 1}} check port {{index (split (index (split $d.api_url "/") 2) ":") 1}}
+{{range gets "/members/*"}}    server {{base .Key}} {{template "member" (map "member" . "part" "address")}} check port {{template "member" (map "member" . "part" "api_port")}}
 {{end}}# END-SERVERS
 # 迁移期:旧主库当「备用后端」(不做健康检查,只在 Patroni 成员里没有主的时候接流量);迁移完成后清空 ENTRY_BACKUP
 {{if getenv "ENTRY_BACKUP"}}    server legacy {{getenv "ENTRY_BACKUP"}} backup
@@ -50,19 +55,19 @@ listen pg_read
     # 成员是否合格跟随它的检查后端(read_check_<成员>)。被判不合格即掐断经它的读连接;本机恢复时不掐备用成员上的连接,新连接自然回本机。
     default-server maxconn 270 on-marked-down shutdown-sessions
 # BEGIN-SERVERS
-{{range gets "/members/*"}}{{$d := json .Value}}    server {{base .Key}} {{index (split (index (split $d.conn_url "/") 2) ":") 0}}:{{index (split (index (split $d.conn_url "/") 2) ":") 1}} track read_check_{{base .Key}}/{{base .Key}}{{if ne (base .Key) (getenv "ENTRY_LOCAL_MEMBER")}} backup{{end}}
+{{range gets "/members/*"}}    server {{base .Key}} {{template "member" (map "member" . "part" "address")}} track read_check_{{base .Key}}/{{base .Key}}{{if ne (base .Key) (getenv "ENTRY_LOCAL_MEMBER")}} backup{{end}}
 {{end}}# END-SERVERS
 
 # 读口的检查后端,每个成员一个,不接流量。HAProxy 2.8 的检查步骤按后端写死端口,不能按成员取,所以按成员拆开。
 # 第一步只建连、不发数据、正常关闭(不用默认的复位关闭),库不为它记日志;第二步带证书问选主组件。
 # BEGIN-SERVERS
-{{range gets "/members/*"}}{{$d := json .Value}}backend read_check_{{base .Key}}
+{{range gets "/members/*"}}backend read_check_{{base .Key}}
     option tcp-check
-    tcp-check connect port {{index (split (index (split $d.conn_url "/") 2) ":") 1}} linger
+    tcp-check connect port {{template "member" (map "member" . "part" "db_port")}} linger
     tcp-check connect default linger
     tcp-check send "GET /read-only?lag={{getenv "ENTRY_READ_LAG_BYTES"}} HTTP/1.0\r\n\r\n"
     tcp-check expect rstring "^HTTP/1\.[01] 200 "
-    server {{base .Key}} {{index (split (index (split $d.conn_url "/") 2) ":") 0}}:{{index (split (index (split $d.conn_url "/") 2) ":") 1}} check port {{index (split (index (split $d.api_url "/") 2) ":") 1}} inter 1s fall 2 rise 2 check-ssl verify required ca-file /tls/ca.crt crt /tls/node.pem
+    server {{base .Key}} {{template "member" (map "member" . "part" "address")}} check port {{template "member" (map "member" . "part" "api_port")}} inter 1s fall 2 rise 2 check-ssl verify required ca-file /tls/ca.crt crt /tls/node.pem
 {{end}}# END-SERVERS
 
 # 平台健康探针:入口进程在跑就回 200
