@@ -21,7 +21,9 @@ PLATFORM_DEPLOY = Path(os.environ.get('ONE_PLATFORM_DEPLOY', ROOT.parents[1] / '
 
 
 def load_platform():
-    return load_module('one_services_deploy', PLATFORM_DEPLOY)
+    with patch.object(sys, 'path', [str(PLATFORM_DEPLOY.parent.parent), *sys.path]):
+        from one import services_deploy
+        return services_deploy
 
 
 def load_module(name, path):

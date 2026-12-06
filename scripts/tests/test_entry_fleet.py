@@ -56,6 +56,7 @@ class EntryFleetTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         remove_everything()
+        cls.addClassCleanup(remove_everything)
         for image in PULLED:
             if subprocess.run(['docker', 'image', 'inspect', image], capture_output=True).returncode != 0:
                 docker('pull', image)
@@ -68,7 +69,7 @@ class EntryFleetTests(unittest.TestCase):
         docker('exec', RUNNER, 'mkdir', '-p', '/drill')
         docker('cp', str(PATRONI), f'{RUNNER}:/drill/patroni')
         docker('cp', str(DRILL), f'{RUNNER}:/drill/fleet_drill.py')
-        docker('cp', str(PLATFORM_DEPLOY), f'{RUNNER}:/drill/one_services_deploy.py')
+        docker('cp', str(PLATFORM_DEPLOY.parent), f'{RUNNER}:/drill/one')
         docker('cp', str(ROOT / '.deploy.patroni.yaml'), f'{RUNNER}:/drill/deploy.patroni.yaml')
         scenarios = SCENARIOS.split(',')
         if FROM_REVISION:
@@ -90,10 +91,6 @@ class EntryFleetTests(unittest.TestCase):
             print('upgrade progress before the failure', progress.stdout)
             raise
         print(json.dumps(cls.results, ensure_ascii=False))
-
-    @classmethod
-    def tearDownClass(cls):
-        remove_everything()
 
     def scenario(self, name):
         if name not in self.results:
