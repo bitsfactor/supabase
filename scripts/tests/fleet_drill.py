@@ -603,12 +603,22 @@ def scenario_local_replica(fleet):
         fleet, local, lambda sampler: on_machine(local, 'stop', 'pt-db', timeout_seconds=120) and None,
         lambda: on_machine(local, 'start', 'pt-db'), lambda: wait_members(list(MACHINES)), 'stop_local_replica_container'))
 
+    def replay_state():
+        return fleet.sql(local, 'select pg_get_wal_replay_pause_state(), pg_postmaster_start_time()::text')[0]
+
     def lag_until(blocking):
         def degrade(sampler):
             if blocking:
                 block_replication(local, leader, True)
             else:
                 fleet.sql(local, 'select pg_wal_replay_pause()')
+                pause_deadline = now() + 5
+                state, postmaster_started_at = replay_state()
+                while state != 'paused' and now() < pause_deadline:
+                    time.sleep(0.1)
+                    state, postmaster_started_at = replay_state()
+                if state != 'paused':
+                    raise RuntimeError(f'{local}: WAL replay pause did not take effect ({state})')
             crossed = None
             started = now()
             # 先写到超过阈值(每次 4 兆字节,总量有上限),之后每 0.5 秒写 1 兆字节保持主库位置前进,最多再等 40 秒
@@ -621,7 +631,13 @@ def scenario_local_replica(fleet):
                     break
                 fill_wal(fleet, leader, 1)
                 time.sleep(0.5)
-            return {'lag_crossed_threshold_ms': crossed, 'lag_bytes_last': replica_lag_bytes(fleet, leader, local)}
+            lag_bytes = replica_lag_bytes(fleet, leader, local)
+            if not blocking:
+                current_state, current_postmaster = replay_state()
+                if current_state != 'paused' or current_postmaster != postmaster_started_at:
+                    raise RuntimeError(f'{local}: WAL replay pause lost ({current_state}); '
+                                       f'postmaster {postmaster_started_at} -> {current_postmaster}; lag {lag_bytes} bytes')
+            return {'lag_crossed_threshold_ms': crossed, 'lag_bytes_last': lag_bytes}
         return degrade
 
     def lag_restore(blocking):
@@ -634,6 +650,8 @@ def scenario_local_replica(fleet):
         return restore
 
     for blocking, name in ((False, 'pause_replay_and_write'), (True, 'block_replication_and_write')):
+        if wait_caught_up(fleet, leader, local, timeout_seconds=60) is None:
+            raise RuntimeError(f'{local}: replica did not catch up before {name}')
         results.append(recovery_case(fleet, local, lag_until(blocking), lag_restore(blocking),
                                      lambda: wait_members(list(MACHINES)), name))
     return {'leader': leader, 'local': local, 'cases': results}
