@@ -65,6 +65,9 @@ bootstrap:
     synchronous_node_count: 1
     # 投票组整体不可用时保持现主;租约 30 秒 / 每 10 秒续一次。
     failsafe_mode: true
+    # 一台机器整机离线后,主库替它保留同步位置多久(Patroni 默认 30 分钟,过了回来只能整库重拷)。
+    # 留一天:停机维护、机房故障后回来自己追上;占用的流水仍受下面的保留上限约束。
+    member_slots_ttl: 1d
     # 复制槽:Patroni 只管自己建的;realtime 的逻辑槽(cainophile_*)配成忽略。
     ignore_slots:
       - type: logical

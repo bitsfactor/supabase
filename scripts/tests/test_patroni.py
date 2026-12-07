@@ -406,6 +406,8 @@ class PatroniTests(unittest.TestCase):
                 # 从库落后时要能自己追上:流水保留上限远大于镜像自带的 4GB,整页内容压缩。
                 self.assertEqual(configuration['bootstrap']['dcs']['postgresql']['parameters']['max_slot_wal_keep_size'], '64GB')
                 self.assertEqual(configuration['bootstrap']['dcs']['postgresql']['parameters']['wal_compression'], 'lz4')
+                # 整机离线一天内回来不用整库重拷。
+                self.assertEqual(configuration['bootstrap']['dcs']['member_slots_ttl'], '1d')
                 if extra.get('PT_STANDBY_HOST'):
                     self.assertEqual(configuration['bootstrap']['dcs']['standby_cluster'],
                                      {'host': '192.0.2.3', 'port': 5433})
