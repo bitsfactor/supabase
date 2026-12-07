@@ -86,6 +86,12 @@ bootstrap:
         # 一台从库悄悄断网时,等待同步确认的提交最多卡这么久(默认 60 秒)。
         wal_sender_timeout: 10s
         wal_receiver_timeout: 10s
+        # 主库替每台从库保留的未取走流水上限。镜像自带 4GB(给单机配的):流水突增时一两分钟就超,
+        # 超了从库的同步位置被作废,没有归档就只能整库重拷(2026-12-05 三台从库同时被甩掉)。
+        # 64GB 让从库落后时自己追上;人走了的成员的位置由 Patroni 到期回收,不靠这个上限。
+        max_slot_wal_keep_size: 64GB
+        # 流水里的整页内容压缩后再写:突增的流水几乎全是整页内容,压缩后异地从库跟得上。
+        wal_compression: lz4
         hot_standby: "on"
         max_connections: $PT_MAX_CONNECTIONS
         max_worker_processes: $PT_MAX_WORKER_PROCESSES
