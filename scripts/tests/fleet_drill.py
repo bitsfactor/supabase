@@ -2,7 +2,7 @@
 
 每台机器是一个 docker-in-docker 容器(自己的 dockerd、自己在外层网络上的地址),按平台标准部署的布局装在 /opt/patroni
 (检出的 docker/patroni + .env),先跑部署钩子、再 docker compose up;.env 的写入与部署钩子的调用都用平台(one)的同一段实现
-(/drill/one/services_deploy.py,由 test_entry_fleet.py 从平台源码包拷进来);所以连法与线上相同:入口连本机库走库容器在固定网络上的地址,
+(/drill/one/business/deployment_script_business.py,由 test_entry_fleet.py 从平台源码包拷进来);所以连法与线上相同:入口连本机库走库容器在固定网络上的地址,
 连别的机器走登记的「机器地址:5433」(那台的发布端口)。m1-m3 是投票机,m4 不带 etcd。
 在演练容器(rwdrill-runner,挂外层 docker 套接字)里运行:python3 fleet_drill.py up [old]|down|<场景>...;结果以一行 JSON 写到标准输出。
 up old:四台先装旧版(/drill/patroni-old 与 rwdrill-*:old 镜像,没有部署钩子),场景 upgrade 按发布顺序逐台升到新版。
@@ -20,7 +20,8 @@ import time
 
 import psycopg2
 
-from one import services_deploy as platform
+from one.business import deployment_script_business as platform
+from one.model.deployment_manifest_info import parse_deploy_yaml
 
 PREFIX = 'rwdrill'
 NETWORK = f'{PREFIX}-wan'
@@ -40,7 +41,7 @@ STATE = Path(os.environ.get('FLEET_STATE', '/drill/state.json'))
 INSTALL = '/opt/patroni'
 COMPOSE_FILE = f'{INSTALL}/docker/patroni/service/docker-compose.yml'
 SUBNET_FIXED = '10.254.240.0/28'
-MANIFEST = platform.parse_deploy_yaml(Path('/drill/deploy.patroni.yaml').read_text())
+MANIFEST = parse_deploy_yaml(Path('/drill/deploy.patroni.yaml').read_text())
 WRITE_PORT = 5000
 READ_PORT = 5001
 DB_PORT = 5433

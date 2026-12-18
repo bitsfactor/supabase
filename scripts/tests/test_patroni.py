@@ -17,13 +17,15 @@ PATRONI = ROOT / 'docker/patroni'
 
 
 # 平台(one)写环境文件与跑部署钩子的实现;本仓是 one 的子模块,钩子的测试走平台的真实路径
-PLATFORM_DEPLOY = Path(os.environ.get('ONE_PLATFORM_DEPLOY', ROOT.parents[1] / 'src/one/services_deploy.py'))
+PLATFORM_DEPLOY = Path(os.environ.get('ONE_PLATFORM_DEPLOY', ROOT.parents[1] / 'src/one/__init__.py'))
 
 
 def load_platform():
     with patch.object(sys, 'path', [str(PLATFORM_DEPLOY.parent.parent), *sys.path]):
-        from one import services_deploy
-        return services_deploy
+        from one.business import deployment_script_business
+        from one.common.deployment_env_file import render_env_file
+        from one.model.deployment_manifest_info import parse_deploy_yaml
+        return deployment_script_business, parse_deploy_yaml, render_env_file
 
 
 def load_module(name, path):
@@ -313,8 +315,8 @@ class PatroniTests(unittest.TestCase):
         """部署钩子经平台的真实路径运行:.env 由平台的写函数生成,钩子由平台跑钩子的那一段调起(配置在钩子的环境里)。
         库容器固定地址 = 子网最后一个可用地址,按平台写法写进 .env(结果与平台把这个地址一并写进去完全相同);
         本机已有的固定网络子网不同、网关就是这个地址、地址被别的容器占着、子网不合法或太小时报错退出,.env 不动。docker 命令用替身。"""
-        platform = load_platform()
-        manifest = platform.parse_deploy_yaml((ROOT / '.deploy.patroni.yaml').read_text())
+        platform, parse_deploy_yaml, render_env_file = load_platform()
+        manifest = parse_deploy_yaml((ROOT / '.deploy.patroni.yaml').read_text())
         def network(subnet, holders, gateway='10.254.240.1'):
             return json.dumps([{'Name': 'patroni-fixed', 'IPAM': {'Config': [{'Subnet': subnet, 'Gateway': gateway}]},
                                 'Containers': {str(index): {'Name': name, 'IPv4Address': f'{address}/28'}
@@ -351,11 +353,11 @@ class PatroniTests(unittest.TestCase):
                 if expected is None:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn('fixed-address:', result.stderr)
-                    self.assertEqual(written, platform.render_env_file(environment))
+                    self.assertEqual(written, render_env_file(environment))
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(sorted(written.split('\n')),
-                                     sorted(platform.render_env_file({**environment, 'PT_DB_ADDRESS': expected}).split('\n')))
+                                     sorted(render_env_file({**environment, 'PT_DB_ADDRESS': expected}).split('\n')))
 
     def test_service_configuration_isolates_rehearsal_with_unchanged_defaults(self):
         manifest = yaml.safe_load((ROOT / '.deploy.patroni.yaml').read_text())

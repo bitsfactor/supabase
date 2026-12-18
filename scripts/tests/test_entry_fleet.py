@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PATRONI = ROOT / 'docker/patroni'
 DRILL = Path(__file__).with_name('fleet_drill.py')
 # 平台(one)写 .env 与跑部署钩子的实现;本仓是 one 的子模块。演练里装机用它,与线上部署脚本同一段
-PLATFORM_DEPLOY = Path(os.environ.get('ONE_PLATFORM_DEPLOY', ROOT.parents[1] / 'src/one/services_deploy.py'))
+PLATFORM_DEPLOY = Path(os.environ.get('ONE_PLATFORM_DEPLOY', ROOT.parents[1] / 'src/one/__init__.py'))
 RUNNER = 'rwdrill-runner'
 IMAGES = {'rwdrill-patroni:test': ('Dockerfile', PATRONI), 'rwdrill-haproxy:test': ('Dockerfile.haproxy', PATRONI)}
 FROM_REVISION = os.environ.get('PATRONI_FLEET_FROM_REVISION', '')
