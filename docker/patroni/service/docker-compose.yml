@@ -124,6 +124,8 @@ services:
     build: {context: .., dockerfile: Dockerfile.haproxy}
     image: one-patroni-haproxy:2.8
     container_name: pt-ha
+    # 连接池不会主动断开，等旧连接结束会让入口在重建时拒绝新连接整整 10 秒。
+    stop_signal: SIGTERM
     restart: unless-stopped
     sysctls: *dead_peer_sysctls
     depends_on: {tls-init: {condition: service_completed_successfully}}
