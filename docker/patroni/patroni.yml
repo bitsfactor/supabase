@@ -112,6 +112,12 @@ postgresql:
   # 沿用 supabase 自带的 postgresql.conf(supautils / pg_cron / pg_net 等预加载全在里面)。
   custom_conf: /etc/postgresql/postgresql.conf
   pgpass: /tmp/pgpass
+  # 整库拷贝(新从库加入、坏机重拷)与线上流量共用来源机器的网口,所以限速:每秒 25 兆字节,约占千兆网口的五分之一。
+  # 来源端先压缩再计速,同样的占用拷得更快。
+  basebackup:
+    - max-rate: 25M
+    # 写成一整串:写成键值时,空数据目录上 Patroni 认不出库版本,会把压缩当成不支持的选项丢掉。
+    - compress=server-lz4
   use_unix_socket: true
   authentication:
     superuser:

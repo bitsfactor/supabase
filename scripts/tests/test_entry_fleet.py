@@ -28,7 +28,7 @@ RUNNER_IMAGE = 'rwdrill-runner:test'
 PULLED = ('quay.io/coreos/etcd:v3.5.17', 'docker:29-dind')
 SCENARIOS = os.environ.get('PATRONI_FLEET_SCENARIOS', 'probe_logging,primary_process_dead,local_replica,members_change,'
                            'entry_without_local_db,primary_container_down,switchovers,forced_failovers,voters_down,'
-                           'local_rebuild,connection_limits')
+                           'local_rebuild,new_replica_while_paused,connection_limits')
 PER_MEMBER_LIMIT = 270
 ENTRIES = 4
 
@@ -258,6 +258,22 @@ class EntryFleetTests(unittest.TestCase):
         result = self.scenario('local_rebuild')
         self.assertIsNotNone(result['first_other_member_ms'])
         self.assertLessEqual(result['first_other_member_ms'], 5000)
+
+    def test_new_replica_while_paused_leaves_the_primary_alone(self):
+        """自动切换暂停时加一台空的、不投票的机器:发起重拷才拷,拷贝限速,拷完跟上;主库不换不重启,别的机器写入 0 失败。"""
+        result = self.scenario('new_replica_while_paused')
+        self.assertTrue(result['waits_for_the_copy_command'], result)
+        self.assertTrue(result['copy_requested'] and result['copy_limited'] and result['copy_compressed'], result)
+        self.assertEqual(result['state'], 'streaming', result)
+        self.assertLess(result['leader_sent_bytes_per_second_max'], 40 * 1024 * 1024, result)      # 限速 25 兆,余量给复制与采样抖动
+        self.assertEqual((result['leader_after'], result['primary_restarted']), ([result['leader']], False), result)
+        for machine, row in result['writes'].items():
+            with self.subTest(machine=machine):
+                self.assertGreater(row['attempts'], 0)
+                self.assertEqual(row['failures'], 0, row)
+        for machine, backends in result['entries'].items():
+            with self.subTest(machine=machine, kind='entry'):
+                self.assertEqual((backends['pg_primary'], backends['pg_read']), ('DOWN', 'UP'), backends)
 
     def test_connection_limits(self):
         """三台从库同时落后:主库上的读连接不超过 4 x 270;每台入口只放进 270 条,其余在入口约 3 秒后被关。"""

@@ -13,6 +13,14 @@ x-tls: &tls {pt-tls: {}}
 # 库容器内的端口只在这里定义:库(Postgres)与选主组件(Patroni REST)监听它们,发布端口与本机入口连本机库都取它们。
 x-database-container-port: &database_container_port 5432
 x-api-container-port: &api_container_port 8008
+# 对端无声消失时多久断开,只在这里定义,库容器与入口共用:空闲连接 10 秒后开始探测、每 5 秒一次、3 次无应答即断;
+# 有未确认数据的连接最多重传 6 次。两种都在 30 秒内断开。系统默认分别是两个多小时和约 15 分钟。
+# 复制建立之后的断线由库参数 wal_sender_timeout / wal_receiver_timeout 判,这里管建立过程中与空闲时。
+x-dead-peer-sysctls: &dead_peer_sysctls
+  net.ipv4.tcp_keepalive_time: 10
+  net.ipv4.tcp_keepalive_intvl: 5
+  net.ipv4.tcp_keepalive_probes: 3
+  net.ipv4.tcp_retries2: 6
 services:
   tls-init:
     build: {context: .., dockerfile: Dockerfile.haproxy}
@@ -62,6 +70,7 @@ services:
     image: one-patroni:15.8.1.085-p4.1.1
     container_name: pt-db
     restart: unless-stopped
+    sysctls: *dead_peer_sysctls
     depends_on: {tls-init: {condition: service_completed_successfully}}
     shm_size: 16gb
     # 停库要等库自己关完(关库时写检查点):超时被强杀,下次启动要做崩溃恢复,离开成员登记更久。
@@ -106,6 +115,7 @@ services:
     image: one-patroni-haproxy:2.8
     container_name: pt-ha
     restart: unless-stopped
+    sysctls: *dead_peer_sysctls
     depends_on: {tls-init: {condition: service_completed_successfully}}
     ports: ["5000:5000", "5001:5001", "127.0.0.1:8009:8009"]      # 5000 = 写口,5001 = 读口,8009 = 平台健康探针(只对本机开放)
     volumes: ["pt-tls:/tls:ro"]

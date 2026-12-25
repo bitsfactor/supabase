@@ -202,6 +202,12 @@ class PatroniTests(unittest.TestCase):
         self.assertIn('\n    option redispatch 1\n', template)
         self.assertIn('server legacy {{getenv "ENTRY_BACKUP"}} backup', template)
 
+    def test_database_and_entry_share_one_dead_peer_detection(self):
+        services = yaml.safe_load((PATRONI / 'service/docker-compose.yml').read_text())['services']
+        self.assertEqual(services['db']['sysctls'], services['ha']['sysctls'])
+        self.assertEqual(set(services['db']['sysctls']), {
+            'net.ipv4.tcp_keepalive_time', 'net.ipv4.tcp_keepalive_intvl', 'net.ipv4.tcp_keepalive_probes', 'net.ipv4.tcp_retries2'})
+
     def test_entry_refuses_to_start_without_its_read_parameters(self):
         names = ('ENTRY_READ_PORT', 'ENTRY_LOCAL_MEMBER', 'ENTRY_READ_LAG_BYTES', 'ENTRY_LOCAL_ADDRESS', 'ENTRY_LOCAL_DB_PORT',
                  'ENTRY_LOCAL_API_PORT')
@@ -410,6 +416,8 @@ class PatroniTests(unittest.TestCase):
                 self.assertEqual(configuration['bootstrap']['dcs']['postgresql']['parameters']['wal_compression'], 'lz4')
                 # 整机离线一天内回来不用整库重拷。
                 self.assertEqual(configuration['bootstrap']['dcs']['member_slots_ttl'], '1d')
+                # 整库拷贝限速,不挤占来源机器的线上流量。
+                self.assertEqual(configuration['postgresql']['basebackup'], [{'max-rate': '25M'}, 'compress=server-lz4'])
                 if extra.get('PT_STANDBY_HOST'):
                     self.assertEqual(configuration['bootstrap']['dcs']['standby_cluster'],
                                      {'host': '192.0.2.3', 'port': 5433})

@@ -117,6 +117,7 @@ def machine_environment(machine, authority, certificate, passwords):
         'ETCD_NAME': machine, 'ETCD_IP': MACHINES[machine], 'ETCD_INITIAL_CLUSTER': voters,
         'TLS_CA_B64': authority, 'TLS_CRT_B64': certificate['TLS_CRT_B64'], 'TLS_KEY_B64': certificate['TLS_KEY_B64'],
         'PT_NETWORK_SUBNET': SUBNET_FIXED, **passwords,
+        'PT_SYNC': 'false',      # 与线上一致:同步确认关闭
     }
     if machine in VOTERS:
         lines['COMPOSE_PROFILES'] = 'etcd'
@@ -501,6 +502,10 @@ def block_replication(machine, leader, blocked):
     if blocked:
         # 已建立的复制连接也要断,否则它照常收日志
         Fleet().sql(leader, 'select pg_terminate_backend(pid) from pg_stat_replication where application_name = %s', (machine,))
+
+
+def running_leaders(machine):
+    return [row['Member'] for row in patroni_members(machine) if row['Role'] == 'Leader' and row['State'] == 'running']
 
 
 def prepare(fleet):
@@ -961,6 +966,63 @@ def scenario_local_rebuild(fleet):
             'after': summarize([row for row in records if row['t'] >= finished], finished)}
 
 
+def scenario_new_replica_while_paused(fleet, megabytes=400):
+    """6c. 自动切换暂停时加一台空的、不投票的机器:部署后它原地等着,不自己拷;发起重拷后按限速从主库拷完并跟上。
+    全程别的机器写口持续写入,主库不换、不重启。"""
+    target = next(name for name in MACHINES if name not in VOTERS)
+    leader, _ = roles()
+    if leader == target:
+        patronictl(target, 'switchover', '--leader', target, '--candidate', VOTERS[0], '--force')
+        leader, _ = roles()
+    environment = load_state()['environments'][target]
+    compose(target, 'down')
+    run('docker', 'exec', machine_name(target), 'sh', '-c', 'rm -rf /opt/supabase/docker/volumes/db/data')
+    # 压不动的随机内容,拷贝时间才由限速决定
+    fleet.sql(leader, "insert into drill_fill(pad) select (select string_agg(md5(random()::text || g || i), '') from generate_series(1, 32) i) "
+                      "from generate_series(1, %s) g", (megabytes * 1024,))
+    patronictl(leader, 'pause', '--wait', 'supabase-main')
+    started_before = str(fleet.sql(leader, 'select pg_postmaster_start_time()')[0][0])
+    writers = {name: Sampler(fleet, name, WRITE_PORT, 'drill-write', write=True) for name in MACHINES if name != target}
+    for writer in writers.values():
+        writer.start()
+    deploy_hook(target, environment)
+    compose(target, 'up', '-d', '--no-build', 'db', 'ha')
+    time.sleep(30)
+    waiting = next((row['State'] for row in patroni_members(leader) if row['Member'] == target), None)
+    # Patroni 的日志走标准错误,并进标准输出才读得到
+    idle = 'running with empty data directory' in run('docker', 'exec', machine_name(target), 'sh', '-c', 'docker logs --tail 20 pt-db 2>&1')
+    started = now()
+    answer = patronictl(leader, 'reinit', 'supabase-main', target, '--force')
+    sent = '/sys/class/net/eth0/statistics/tx_bytes'
+    command, rates, state, previous, measured = '', [], None, int(run('docker', 'exec', machine_name(leader), 'cat', sent)), now()
+    while now() - started < 600:
+        time.sleep(1)
+        current = int(run('docker', 'exec', machine_name(leader), 'cat', sent))
+        rates.append(round((current - previous) / (now() - measured)))
+        previous, measured = current, now()
+        if not command:
+            command = on_machine(target, 'exec', 'pt-db', 'sh', '-c', 'cat /proc/[0-9]*/cmdline | tr "\\0" " " | grep -o "pg_basebackup .*"',
+                                 check=False).strip()
+            if command:      # 拷贝先等一次平缓的检查点(线上几分钟);演练里催它立刻做完
+                fleet.sql(leader, 'checkpoint')
+        state = next((row['State'] for row in patroni_members(leader) if row['Member'] == target), None)
+        if state == 'streaming':
+            break
+    copied_ms = round((now() - started) * 1000)
+    time.sleep(10)
+    records = {name: writer.stop() for name, writer in writers.items()}
+    entries = {name: {row[0]: row[2] for row in entry_state(name) if row[1] == target} for name in MACHINES}
+    result = {'leader': leader, 'target': target, 'waiting_state': waiting, 'waits_for_the_copy_command': idle,
+              'copy_requested': 'Success' in answer, 'copy_limited': '--max-rate=25M' in command, 'copy_compressed': '--compress=server-lz4' in command,
+              'state': state, 'copied_ms': copied_ms, 'leader_sent_bytes_per_second_max': max(rates), 'entries': entries,
+              'leader_after': running_leaders(leader), 'primary_restarted': str(fleet.sql(leader, 'select pg_postmaster_start_time()')[0][0]) != started_before,
+              'writes': {name: summarize(rows, started) for name, rows in records.items()}}
+    patronictl(leader, 'resume', '--wait', 'supabase-main')
+    fleet.sql(leader, 'truncate drill_fill')
+    wait_members(list(MACHINES))
+    return result
+
+
 def scenario_connection_limits(fleet, per_entry=400):
     """7. 三台从库同时落后,四台入口的读口都退到主库:主库上的读连接不超过 4 x 270;超出的连接在入口排队约 3 秒后被关。"""
     leader, replicas = roles()
@@ -1397,6 +1459,7 @@ SCENARIOS = {
     'forced_failovers': scenario_forced_failovers,
     'voters_down': scenario_voters_down,
     'local_rebuild': scenario_local_rebuild,
+    'new_replica_while_paused': scenario_new_replica_while_paused,
     'connection_limits': scenario_connection_limits,
     'probe_logging': scenario_probe_logging,
     'upgrade': scenario_upgrade,
