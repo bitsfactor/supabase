@@ -1221,7 +1221,7 @@ def scenario_new_replica_while_paused(fleet, megabytes=400):
     if leader == target:
         patronictl(target, 'switchover', '--leader', target, '--candidate', VOTERS[0], '--force')
         leader, _ = roles()
-    environment = load_state()['environments'][target]
+    previous = versions(target)[1]
     compose(target, 'down')
     run('docker', 'exec', machine_name(target), 'sh', '-c', 'cd /opt/supabase/docker/volumes/db && mv data "$(mktemp -d ./retired.XXXXXX)/data"')
     # 压不动的随机内容,拷贝时间才由限速决定
@@ -1234,9 +1234,11 @@ def scenario_new_replica_while_paused(fleet, megabytes=400):
     writers = {name: Sampler(fleet, name, WRITE_PORT, 'drill-write', write=True) for name in MACHINES if name != target}
     for writer in writers.values():
         writer.start()
-    deploy_hook(target, environment)
-    compose(target, 'up', '-d', '--no-build', 'db', 'ha')
-    time.sleep(30)
+    published = publish(target, {'PT_MAX_CONNECTIONS': '2012'})
+    compose(target, 'up', '-d', '--no-build', 'ha')
+    time.sleep(35)
+    current, accepted, running = versions(target)
+    assert published == 0 and previous != current == accepted == running, (previous, current, accepted, running)
     waiting = next((row['State'] for row in patroni_members(leader) if row['Member'] == target), None)
     # Patroni 的日志走标准错误,并进标准输出才读得到
     idle = 'running with empty data directory' in run('docker', 'exec', machine_name(target), 'sh', '-c', 'docker logs --tail 20 pt-db 2>&1')

@@ -16,8 +16,6 @@ CURRENT = RELEASES / 'current'
 ACCEPTED = RELEASES / 'accepted'
 REJECTED = RELEASES / 'rejected'
 LOCAL = Path('/etc/patroni')
-
-
 LIFETIME = RELEASES / '.supervisor'
 TAKEOVER_SECONDS = 30
 
@@ -90,7 +88,7 @@ def supervise(stopping):
             key = (target / 'root-key').read_text()
             result = subprocess.run(['/opt/pgsodium-key.sh'], env=dict(os.environ, PT_PGSODIUM_ROOT_KEY=key))
             if result.returncode:
-                if not accepted or accepted == target:
+                if version is None or accepted == target:
                     result.check_returncode()
                 select_version(REJECTED, publication)
                 print(f'{target.name} root key rejected, rollback to {accepted.name}')
@@ -99,12 +97,12 @@ def supervise(stopping):
                 process.kill()
                 process.wait()
                 process = None
-            version = target
             # 平台命令、解释器和证书都跟着实际运行的版本走。
-            select_version(LOCAL, version)
-            if accepted is None:
-                select_version(ACCEPTED, version.name)
-                accepted = version
+            select_version(LOCAL, target)
+            if version is None:
+                select_version(ACCEPTED, target.name)
+                accepted = target
+            version = target
             deadline_ns = time.monotonic_ns() + TAKEOVER_SECONDS * 1_000_000_000
             print(f'starting {version.name}')
         if not process:
