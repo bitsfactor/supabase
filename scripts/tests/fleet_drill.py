@@ -19,6 +19,7 @@ import threading
 import time
 
 import psycopg2
+import yaml
 
 from one.business import deployment_script_business as platform
 from one.model.deployment_manifest_info import parse_deploy_yaml
@@ -33,7 +34,7 @@ DIND_IMAGE = 'rwdrill-runner:test'
 RUNNER = f'{PREFIX}-runner'
 RUNNER_ADDRESS = '10.231.0.100'
 # 版本 -> (外层镜像名 -> 机器里的名字,与编排文件一致,所以编排文件原样使用、不构建;换版本 = 重新打这两个名字)
-INNER_IMAGES = {version: {f'rwdrill-patroni:{version}': 'one-patroni:15.8.1.085-p4.1.1',
+INNER_IMAGES = {version: {f'rwdrill-patroni:{version}': 'one-patroni-release:4.1.1' if version == 'test' else 'one-patroni:15.8.1.085-p4.1.1',
                           f'rwdrill-haproxy:{version}': 'one-patroni-haproxy:2.8'} for version in ('test', 'old')}
 ETCD_IMAGE = 'quay.io/coreos/etcd:v3.5.17'
 SOURCES = {'test': Path('/drill/patroni'), 'old': Path('/drill/patroni-old')}
@@ -117,7 +118,6 @@ def machine_environment(machine, authority, certificate, passwords):
         'ETCD_NAME': machine, 'ETCD_IP': MACHINES[machine], 'ETCD_INITIAL_CLUSTER': voters,
         'TLS_CA_B64': authority, 'TLS_CRT_B64': certificate['TLS_CRT_B64'], 'TLS_KEY_B64': certificate['TLS_KEY_B64'],
         'PT_NETWORK_SUBNET': SUBNET_FIXED, **passwords,
-        'PT_SYNC': 'false',      # 与线上一致:同步确认关闭
     }
     if machine in VOTERS:
         lines['COMPOSE_PROFILES'] = 'etcd'
@@ -199,7 +199,10 @@ def up(version='test'):
         list(pool.map(start_machine, MACHINES))
     archive = '/tmp/rwdrill-images.tar'
     versions = ('test', 'old') if version == 'old' else ('test',)
-    run('docker', 'save', '-o', archive, ETCD_IMAGE, *[image for name in versions for image in INNER_IMAGES[name]], timeout_seconds=1800)
+    # 只导出摘要会丢掉镜像的仓库名，内层编排无法按仓库和摘要找到镜像。
+    database = yaml.safe_load((SOURCES['test'] / 'service/docker-compose.yml').read_text())['services']['db']['image']
+    run('docker', 'save', '-o', archive, ETCD_IMAGE, database.partition('@')[0],
+        *[image for name in versions for image in INNER_IMAGES[name]], timeout_seconds=1800)
     with concurrent.futures.ThreadPoolExecutor(len(MACHINES)) as pool:
         list(pool.map(lambda machine: load_images(machine, archive), MACHINES))
     os.remove(archive)
@@ -308,7 +311,7 @@ class Sampler(threading.Thread):
                     connection.close()
             except Exception as failure:
                 error = error_text(failure)
-            self.records.append({'t': started, 'member': member, 'in_recovery': in_recovery, 'error': error})
+            self.records.append({'t': started, 'completed': now(), 'member': member, 'in_recovery': in_recovery, 'error': error})
             self.halt.wait(max(0.0, SAMPLE_INTERVAL_SECONDS - (now() - started)))
 
     def stop(self):
@@ -344,7 +347,7 @@ class PoolWriter(threading.Thread):
                     except Exception:
                         pass
                     pool[index] = None
-                self.records.append({'t': started, 'member': member, 'in_recovery': in_recovery, 'error': error})
+                self.records.append({'t': started, 'completed': now(), 'member': member, 'in_recovery': in_recovery, 'error': error})
             self.halt.wait(max(0.0, SAMPLE_INTERVAL_SECONDS - (now() - started)))
         for connection in pool:
             if connection is not None:
@@ -425,10 +428,18 @@ def kill_postmaster(machine):
 
 def entry_state(machine):
     """入口统计:各后端里各成员的状态。"""
-    script = ('import socket,csv,io\ns=socket.socket(socket.AF_UNIX);s.connect("/tmp/haproxy.sock");s.sendall(b"show stat\\n")\n'
-              'd=b""\nwhile True:\n c=s.recv(65536)\n if not c: break\n d+=c\n'
-              'for x in csv.DictReader(io.StringIO(d.decode().lstrip("# "))):\n'
-              ' if x["svname"] not in ("FRONTEND","BACKEND"): print(x["pxname"],x["svname"],x["status"].split()[0],x["scur"])\n')
+    script = """
+import csv, json, socket
+slots = json.load(open('/var/lib/entry/state.json'))['slots']
+with socket.socket(socket.AF_UNIX) as connection:
+    connection.connect('/tmp/haproxy.sock')
+    connection.sendall(b'show stat\\n')
+    for row in csv.DictReader(connection.makefile()):
+        slot = slots.get(row['svname'])
+        if slot:
+            status = 'UP' if row['status'] == 'no check' else row['status'].split()[0]
+            print(row['# pxname'], slot[0], status, row['scur'], row['addr'])
+"""
     rows = on_machine(machine, 'exec', 'pt-ha', 'python3', '-c', script, check=False, timeout_seconds=20).splitlines()
     return [row.split() for row in rows if row.strip()]
 
@@ -471,10 +482,10 @@ def etcd_members(*arguments):
 GHOST_ADDRESS = '10.231.0.50'
 
 
-def put_ghost_member(name):
-    """登记一个新成员(地址上没有机器,检查会判它下线):各入口应当各重载一次。"""
-    value = json.dumps({'conn_url': f'postgres://{GHOST_ADDRESS}:{DB_PORT}/postgres',
-                        'api_url': f'https://{GHOST_ADDRESS}:8008/patroni', 'state': 'running', 'role': 'replica'})
+def put_ghost_member(name, address):
+    """登记一个新成员(地址上没有机器,检查会判它下线):各入口只改它的位置。"""
+    value = json.dumps({'conn_url': f'postgres://{address}:{DB_PORT}/postgres',
+                        'api_url': f'https://{address}:8008/patroni', 'state': 'running', 'role': 'replica'})
     etcd_members('put', f'/one/supabase-main/members/{name}', value)
 
 
@@ -545,7 +556,7 @@ def scenario_primary_process_dead(fleet):
                                                                 check=False).strip(),
                          'postgres_ready': on_machine(leader, 'exec', 'pt-db', 'sh', '-c', 'pg_isready -h 127.0.0.1 -p 5432 >/dev/null && echo yes || echo no',
                                                       check=False).strip(),
-                         'read_check': [row for row in entry_state(leader) if row[0] == f'read_check_{leader}']})
+                         'read_check': [row for row in entry_state(leader) if row[:2] == ['pg_read', leader]]})
     time.sleep(14)
     records = stop_all(threads)
     for connection in held:
@@ -675,15 +686,15 @@ def held_cut_summary(held, origin):
     return {'held': len(held), 'cut': len(cut), 'cut_ms_range': [min(cut), max(cut)] if cut else None}
 
 
-def wait_reloaded(before, timeout_seconds=60):
-    """等每台入口的工作进程号都换过一次;返回各台相对调用时刻的毫秒数。"""
-    started, result = now(), {}
-    while now() - started < timeout_seconds and len(result) < len(MACHINES):
-        for machine, row in entry_processes().items():
-            if machine not in result and row['pid'] not in (None, before[machine]['pid']):
-                result[machine] = round((now() - started) * 1000)
+def wait_address(member, address):
+    """等所有入口读口都采用新地址。空地址表示已移除。"""
+    started = now()
+    while now() - started < 15:
+        entries = [entry_state(machine) for machine in MACHINES]
+        if all(rows and [row[4] for row in rows if row[:2] == ['pg_read', member]] == address for rows in entries):
+            return
         time.sleep(0.3)
-    return result
+    raise TimeoutError(f'{member}: expected {address}, got {entries}')
 
 
 def backends_of(member):
@@ -692,10 +703,7 @@ def backends_of(member):
 
 
 def scenario_members_change(fleet):
-    """2. 成员增减与重载:
-    lost / back:一台从库停掉直到它从登记里消失,再启动回来 —— 各入口都不重载,它的后端留在入口里被判下线、回来后上线;
-    added:登记一个新成员 —— 各入口各重载一次,三类后端同时出现;重载前后写口无主、读口不可用的时间(每台写口、读口每 100 毫秒一次新连接);
-    removed:删掉它的登记 —— 不重载,后端留着;next_added:再登记另一个新成员 —— 重载,上一个已删除的成员这时才消失。"""
+    """从库离开、回来以及登记新增、换地址、移除时持续读写,记录进程号与长连接。"""
     leader, replicas = roles()
     member = 'm4' if 'm4' != leader else replicas[0]
     watcher = next(machine for machine in MACHINES if machine not in (member, leader))
@@ -707,7 +715,7 @@ def scenario_members_change(fleet):
         time.sleep(2)
         before, memory_before = entry_processes(), cgroup_memory(watcher)
         started = now()
-        detail = action(before)
+        detail = action()
         time.sleep(settle)
         records = {kind: stop_all(threads) for kind, threads in load.items()}
         results[phase] = {**detail, 'entries': reload_report(before, entry_processes()),
@@ -715,12 +723,13 @@ def scenario_members_change(fleet):
                                    for machine, rows in records['read'].items()},
                           'write': {machine: summarize([row for row in rows if row['t'] >= started], started)
                                     for machine, rows in records['write'].items()},
-                          'held_cut': held_cut_summary(held, started),
+                          'held_cut': {name: held_cut_summary([row for row in held if row.member == name], started)
+                                       for name in MACHINES},
                           'entry_memory_before': memory_before, 'entry_memory_after': cgroup_memory(watcher)}
         for connection in held:
             connection.close()
 
-    def lose(_):
+    def lose():
         on_machine(member, 'stop', 'pt-db', timeout_seconds=120)
         started = now()
         while now() - started < 120:
@@ -728,41 +737,38 @@ def scenario_members_change(fleet):
             if rows and not any(row['Member'] == member for row in rows):
                 break
             time.sleep(1)
-        return {'unregistered_after_ms': round((now() - started) * 1000), 'backends_while_gone': backends_of(member)}
+        wait_address(member, [])
+        return {'unregistered_after_ms': round((now() - started) * 1000)}
 
-    def come_back(_):
+    def come_back():
         on_machine(member, 'start', 'pt-db')
         wait_members(list(MACHINES))
         time.sleep(5)
         return {'backends_after_back': backends_of(member)}
 
-    def add(name):
-        def action(before):
-            put_ghost_member(name)
-            return {'reloaded_after_ms': wait_reloaded(before), 'backends': backends_of(name)}
-        return action
+    ghost = f'{PREFIX}-ghost'
 
-    def remove(name):
-        def action(_):
-            delete_ghost_member(name)
-            time.sleep(10)
-            return {'backends_after_delete': backends_of(name)}
-        return action
+    def change(address):
+        put_ghost_member(ghost, address)
+        wait_address(ghost, [f'{address}:{DB_PORT}'])
+        return {}
+
+    def remove():
+        delete_ghost_member(ghost)
+        wait_address(ghost, [])
+        return {}
 
     observe('lost', lose, 10)
     observe('back', come_back, 5)
-    observe('added', add('rwdrill-ghost-1'), 40)
-    observe('removed', remove('rwdrill-ghost-1'), 2)
-    observe('next_added', add('rwdrill-ghost-2'), 5)
-    results['next_added']['earlier_removed_backends'] = backends_of('rwdrill-ghost-1')
-    delete_ghost_member('rwdrill-ghost-2')
+    observe('added', lambda: change(GHOST_ADDRESS), 5)
+    observe('changed', lambda: change('10.231.0.51'), 5)
+    observe('removed', remove, 2)
     wait_members(list(MACHINES))
     return results
 
 
 def scenario_entry_without_local_db(fleet):
-    """2b. 库容器不在时入口能启动、能重载(本机成员按地址连,不解析容器名)。
-    一台从库机器上强杀库容器(选主组件来不及注销,成员仍在登记里),随即重启入口;再登记一个新成员让它重载。"""
+    """本机库不在时也能启动入口并接受新成员。"""
     _, replicas = roles()
     local = replicas[0]
     on_machine(local, 'kill', 'pt-db', timeout_seconds=60)
@@ -777,14 +783,14 @@ def scenario_entry_without_local_db(fleet):
     restarted = {'entry_ready_ms': ready_ms, 'local_backends': backends_of(local)[local],
                  'ha_running': on_machine(local, 'inspect', 'pt-ha', '--format', '{{.State.Running}}').strip()}
     before = entry_processes()
-    put_ghost_member('rwdrill-ghost-3')
-    reloaded = wait_reloaded(before)
-    after = {'reloaded_after_ms': reloaded.get(local), 'ghost_backends': backends_of('rwdrill-ghost-3')[local],
-             'local_backends': backends_of(local)[local]}
-    delete_ghost_member('rwdrill-ghost-3')
+    ghost = f'{PREFIX}-ghost'
+    put_ghost_member(ghost, GHOST_ADDRESS)
+    wait_address(ghost, [f'{GHOST_ADDRESS}:{DB_PORT}'])
+    changes = reload_report(before, entry_processes())
+    delete_ghost_member(ghost)
     on_machine(local, 'start', 'pt-db')
     wait_members(list(MACHINES))
-    return {'local': local, 'registered_when_entry_restarted': still_registered, 'restarted': restarted, 'reload': after}
+    return {'local': local, 'registered_when_entry_restarted': still_registered, 'restarted': restarted, 'entries': changes}
 
 
 def scenario_primary_container_down(fleet):
@@ -857,6 +863,11 @@ def cycle_report(records, windows):
                 summary = summarize(part, begin)
                 summary['landed_on_replica'] = sum(1 for record in part if record['in_recovery'])
                 row[kind][machine] = {key: summary[key] for key in ('attempts', 'failures', 'failure_window_ms', 'landed_on_replica', 'errors')}
+                if 'command_ms' in window and kind != 'read':
+                    returned = begin + window['command_ms'] / 1000
+                    row[kind][machine]['writable_ms'] = next(
+                        (round((record['completed'] - returned) * 1000) for record in part
+                         if record['t'] >= returned and record['member'] == window['new'] and not record['error']), None)
         cycles.append(row)
     return cycles
 

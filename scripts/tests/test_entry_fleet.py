@@ -1,7 +1,7 @@
 """库入口测试库组验收:四台「机器」(docker-in-docker,一主三从,三票 etcd)各跑一份平台标准部署,入口带证书检查真实 Patroni。
 场景与采样在 fleet_drill.py(放进演练容器运行);这里只负责建镜像、起演练容器、按进度稿 docs/db-read-write-split-progress.md §5 判结果。
 
-需要本机 docker(能跑特权容器)与外网(首次构建要装 Patroni、下载 confd),全部场景约二十分钟,默认跳过;运行:
+需要本机 docker(能跑特权容器)与外网(首次构建要装 Patroni),全部场景约二十分钟,默认跳过;运行:
 PATRONI_FLEET_DRILL=1 python3 -m unittest -v scripts.tests.test_entry_fleet
 只想跑部分场景:PATRONI_FLEET_SCENARIOS=primary_process_dead,local_replica。
 旧版升新版:PATRONI_FLEET_FROM_REVISION=<线上现版本的提交> —— 四台先跑那个提交的 docker/patroni(镜像同样由它构建),
@@ -15,6 +15,8 @@ import subprocess
 import tempfile
 import unittest
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[2]
 PATRONI = ROOT / 'docker/patroni'
 DRILL = Path(__file__).with_name('fleet_drill.py')
@@ -25,7 +27,8 @@ IMAGES = {'rwdrill-patroni:test': ('Dockerfile', PATRONI), 'rwdrill-haproxy:test
 FROM_REVISION = os.environ.get('PATRONI_FLEET_FROM_REVISION', '')
 OLD_IMAGES = {'rwdrill-patroni:old': 'Dockerfile', 'rwdrill-haproxy:old': 'Dockerfile.haproxy'}
 RUNNER_IMAGE = 'rwdrill-runner:test'
-PULLED = ('quay.io/coreos/etcd:v3.5.17', 'docker:29-dind')
+DATABASE_IMAGE = yaml.safe_load((PATRONI / 'service/docker-compose.yml').read_text())['services']['db']['image']
+PULLED = ('quay.io/coreos/etcd:v3.5.17', 'docker:29-dind', DATABASE_IMAGE.partition('@')[0])
 SCENARIOS = os.environ.get('PATRONI_FLEET_SCENARIOS', 'probe_logging,primary_process_dead,local_replica,members_change,'
                            'entry_without_local_db,primary_container_down,switchovers,forced_failovers,voters_down,'
                            'local_rebuild,new_replica_while_paused,connection_limits')
@@ -156,49 +159,33 @@ class EntryFleetTests(unittest.TestCase):
             with self.subTest(machine=machine, kind='reload'):
                 self.assertEqual((row['reloads'], row['pid_changed']), (0, False), row)
 
-    def assert_all_backends(self, member, backends, status=None):
-        """每台入口里 member 的三类后端(写口、读口、读口检查)都在;给了 status 时都是这个状态。"""
-        for machine, groups in backends.items():
-            with self.subTest(machine=machine, member=member):
-                self.assertEqual(sorted(groups), ['pg_primary', 'pg_read', f'read_check_{member}'], groups)
-                if status:
-                    self.assertEqual(set(groups.values()), {status}, groups)
-
-    def test_member_changes_reload_only_when_a_member_is_added(self):
-        """成员从登记里消失与原样回来:各入口都不重载,它的后端留着被判下线、回来后检查判它合格。
-        新增成员:各入口各重载一次,三类后端同时出现;重载前后写口、读口的新连接 0 失败;入口内存在上限内。
-        删除登记不重载,下一次新增成员时它才消失。"""
+    def test_member_changes_preserve_other_connections(self):
         result = self.scenario('members_change')
-        self.assert_no_reload(result['lost']['entries'])
-        self.assert_all_backends(result['member'], result['lost']['backends_while_gone'], 'DOWN')
-        self.assert_no_reload(result['back']['entries'])
-        self.assertEqual({groups['read_check_' + result['member']] for groups in result['back']['backends_after_back'].values()},
-                         {'UP'})
-        for phase, ghost in (('added', 'rwdrill-ghost-1'), ('next_added', 'rwdrill-ghost-2')):
-            for machine, row in result[phase]['entries'].items():
-                with self.subTest(phase=phase, machine=machine):
-                    self.assertEqual((row['reloads'], row['pid_changed']), (1, True), row)
-            self.assert_all_backends(ghost, result[phase]['backends'])
-        for kind in ('read', 'write'):
-            for machine, row in result['added'][kind].items():
-                with self.subTest(phase='added', machine=machine, kind=kind):
-                    self.assertGreater(row['attempts'], 0)
-                    self.assertEqual(row['failures'], 0, row)
-        self.assert_no_reload(result['removed']['entries'])
-        self.assert_all_backends('rwdrill-ghost-1', result['removed']['backends_after_delete'])
-        self.assertEqual(result['next_added']['earlier_removed_backends'], {machine: {} for machine in result['next_added']['entries']})
-        for phase in ('lost', 'back', 'added', 'removed', 'next_added'):
-            self.assertLess(result[phase]['entry_memory_after'][1], 256 * 1024 * 1024)
+        for phase in ('lost', 'back', 'added', 'changed', 'removed'):
+            with self.subTest(phase=phase):
+                self.assert_no_reload(result[phase]['entries'])
+                held = result[phase]['held_cut']
+                self.assertEqual(sum(row['held'] for row in held.values()), 100)
+                for name, row in held.items():
+                    expected = row['held'] if phase == 'lost' and name == result['member'] else 0
+                    self.assertEqual(row['cut'], expected, (name, row))
+                self.assertLess(result[phase]['entry_memory_after'][1], 256 * 1024 * 1024)
+        for groups in result['back']['backends_after_back'].values():
+            self.assertEqual(groups, {'pg_read': 'UP'})
+        for phase in ('added', 'changed', 'removed'):
+            for kind in ('read', 'write'):
+                for machine, row in result[phase][kind].items():
+                    with self.subTest(phase=phase, machine=machine, kind=kind):
+                        self.assertGreater(row['attempts'], 0)
+                        self.assertEqual(row['failures'], 0, row)
 
-    def test_entry_starts_and_reloads_without_the_local_database_container(self):
+    def test_entry_starts_without_the_local_database_container(self):
         result = self.scenario('entry_without_local_db')
         self.assertTrue(result['registered_when_entry_restarted'], result)
         self.assertEqual(result['restarted']['ha_running'], 'true')
         self.assertIsNotNone(result['restarted']['entry_ready_ms'])
-        local = result['local']
-        self.assert_all_backends(local, {local: result['restarted']['local_backends']}, 'DOWN')
-        self.assertIsNotNone(result['reload']['reloaded_after_ms'], result)
-        self.assert_all_backends('rwdrill-ghost-3', {local: result['reload']['ghost_backends']})
+        self.assertEqual(result['restarted']['local_backends'], {'pg_read': 'DOWN'})
+        self.assert_no_reload(result['entries'])
 
     def test_primary_container_down_keeps_replica_reads(self):
         """主库容器停 60 秒:三台从库机器的读口 0 失败;主库那台 5 秒内退到别的从库。"""
@@ -232,7 +219,13 @@ class EntryFleetTests(unittest.TestCase):
         # 写口新连接每 100 毫秒一次,失败次数约等于失败时长。判据:旧主机器每次切换的失败次数不超过其余机器的最大值加 5
         # (旧主机器的本机成员走库容器地址,停库时连接立刻被拒、换一台重试,与其余机器同量级)。
         failures = {'old': [], 'others': []}
+        self.assertEqual(len(cycles), 20)
         for cycle in cycles:
+            self.assertTrue(cycle['command_ok'])
+            for kind in ('write_new', 'write_pool'):
+                for row in cycle[kind].values():
+                    self.assertIsNotNone(row['writable_ms'], row)
+                    self.assertLessEqual(row['writable_ms'], 3000, row)
             for machine, row in cycle['write_new'].items():
                 failures['old' if machine == cycle['old'] else 'others'].append(row['failures'])
         print('write_new failures per cycle', json.dumps({key: sorted(value) for key, value in failures.items()}))
@@ -273,7 +266,7 @@ class EntryFleetTests(unittest.TestCase):
                 self.assertEqual(row['failures'], 0, row)
         for machine, backends in result['entries'].items():
             with self.subTest(machine=machine, kind='entry'):
-                self.assertEqual((backends['pg_primary'], backends['pg_read']), ('DOWN', 'UP'), backends)
+                self.assertEqual(backends, {'pg_read': 'UP'})
 
     def test_connection_limits(self):
         """三台从库同时落后:主库上的读连接不超过 4 x 270;每台入口只放进 270 条,其余在入口约 3 秒后被关。"""

@@ -133,34 +133,6 @@
     "reason": "现有删除不存在文件的幂等处理；本轮不改运行行为。"
   },
   {
-    "path": "docker/patroni/ha-entrypoint.sh",
-    "rule": "SC2086",
-    "source": "confd -backend etcdv3 -watch -confdir /etc/confd -prefix \"/one/$PT_SCOPE\" $NODES -scheme https \\",
-    "count": 1,
-    "reason": "现有 confd 命令刻意展开多个 -node 参数；仅冻结该行。"
-  },
-  {
-    "path": "docker/patroni/render.py",
-    "rule": "abbreviation",
-    "source": "cfg = yaml.safe_load(text)",
-    "count": 1,
-    "reason": "存量脚本命名；本轮冻结具体行，新增代码须使用完整命名。"
-  },
-  {
-    "path": "docker/patroni/render.py",
-    "rule": "abbreviation",
-    "source": "cfg[\"bootstrap\"][\"dcs\"][\"standby_cluster\"] = block",
-    "count": 1,
-    "reason": "存量脚本命名；本轮冻结具体行，新增代码须使用完整命名。"
-  },
-  {
-    "path": "docker/patroni/render.py",
-    "rule": "abbreviation",
-    "source": "yaml.safe_dump(cfg, sys.stdout, default_flow_style=False)",
-    "count": 1,
-    "reason": "存量脚本命名；本轮冻结具体行，新增代码须使用完整命名。"
-  },
-  {
     "path": "docker/patroni/tls-init.sh",
     "rule": "SC2012",
     "source": "echo \"tls ready: $(ls /tls | tr '\\n' ' ')\"",

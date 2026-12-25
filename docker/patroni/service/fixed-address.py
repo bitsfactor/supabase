@@ -7,6 +7,7 @@
 本脚本不解析环境文件)。推导地址,对照本机已有的固定网络核对,通过后把 PT_DB_ADDRESS 写进环境文件
 (编排文件里库容器的固定地址与入口连本机库的地址都取它)。任何一项不过就报错退出,编排文件不会被执行,旧容器原样在跑。
 """
+import hashlib
 import ipaddress
 import json
 import os
@@ -18,8 +19,8 @@ NETWORK_NAME = 'patroni-fixed'
 DATABASE_CONTAINER = 'pt-db'
 SUBNET_KEY = 'PT_NETWORK_SUBNET'
 ADDRESS_KEY = 'PT_DB_ADDRESS'
-# 网关 + 证书落地、投票成员、库、入口、盯守各一个地址
-MINIMUM_USABLE_ADDRESSES = 6
+# 网关 + 证书落地、发布、投票成员、库、入口、盯守各一个地址
+MINIMUM_USABLE_ADDRESSES = 7
 
 
 class FixedAddressError(ValueError):
@@ -56,12 +57,12 @@ def check_existing_network(subnet_text, address, network):
                                     'refusing before any container is touched')
 
 
-def with_address(environment_text, address):
-    """环境文件内容里 PT_DB_ADDRESS 换成(或补上)这个地址,其余行原样。
-    行只按换行符拆分(值里的其它控制字符原样保留);新行用平台写环境文件的写法(KEY="值"),地址里没有要转义的字符。"""
+def with_derived_values(environment_text, values):
+    """环境文件中更新固定地址与看护文件摘要,其余行原样。
+    行只按换行符拆分(值里的其它控制字符原样保留);新行用平台写环境文件的写法(KEY="值"),这两项里没有要转义的字符。"""
     body = environment_text[:-1] if environment_text.endswith('\n') else environment_text
-    lines = [line for line in body.split('\n') if not line.startswith(f'{ADDRESS_KEY}=')] if body else []
-    return '\n'.join(lines + [f'{ADDRESS_KEY}="{address}"']) + '\n'
+    lines = [line for line in body.split('\n') if line.partition('=')[0] not in values] if body else []
+    return '\n'.join(lines + [f'{key}="{value}"' for key, value in values.items()]) + '\n'
 
 
 def inspect_network():
@@ -80,7 +81,13 @@ def prepare(environment_path, subnet_text):
     check_existing_network(subnet_text, address, inspect_network())
     temporary = environment_path.with_name(environment_path.name + '.fixed-address')
     # 按字节读写:文本方式读会把值里的回车当成换行
-    temporary.write_bytes(with_address(environment_path.read_bytes().decode(), address).encode())
+    # 编排只比较挂载路径，看护内容变更必须也经过重建检查。
+    source = Path(__file__).resolve().parents[1]
+    digest = hashlib.sha256()
+    for name in ('supervise.py', 'pgsodium-key.sh'):
+        digest.update((source / name).read_bytes())
+    values = {ADDRESS_KEY: address, 'PT_SUPERVISOR_HASH': digest.hexdigest()}
+    temporary.write_bytes(with_derived_values(environment_path.read_bytes().decode(), values).encode())
     temporary.chmod(environment_path.stat().st_mode & 0o777)
     temporary.replace(environment_path)
     print(f'fixed-address: {SUBNET_KEY}={subnet_text} -> {ADDRESS_KEY}={address}')

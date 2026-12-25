@@ -14,6 +14,7 @@ import io
 import json
 import os
 import socket
+import ssl
 import threading
 import time
 from urllib.parse import parse_qs, urlsplit
@@ -57,9 +58,13 @@ class Member:
         return 404
 
     def serve_checks(self, check):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain('/tls/node.crt', '/tls/node.key')
+        context.load_verify_locations('/tls/ca.crt')
+        context.verify_mode = ssl.CERT_REQUIRED
         while True:
             connection, _ = check.accept()
-            with connection:
+            with context.wrap_socket(connection, server_side=True) as connection:
                 connection.settimeout(2)
                 try:
                     request = connection.recv(4096).decode(errors='replace').split(' ')
@@ -153,7 +158,8 @@ def read_states(entry):
         while chunk := stats.recv(65536):
             content += chunk
     rows = csv.DictReader(io.StringIO(content.decode().lstrip('# ')))
-    return {row['svname']: row['status'] for row in rows if row['pxname'] == 'pg_read'}
+    names = {f'127.0.0.1:{port}': name for name, port, _ in MEMBERS}
+    return {names[row['addr']]: row['status'] for row in rows if row['pxname'] == 'pg_read' and row['addr'] in names}
 
 
 def wait_until(condition, timeout_seconds=20):
@@ -374,7 +380,14 @@ def main():
     for entry in ENTRIES:
         wait_until(lambda entry=entry: all(read_states(entry).get(member.name, '').startswith('UP') for member in members), 30)
     probes = Probes()
-    time.sleep(3)
+    # 短暂读检查失败时，库仍在服务。新连接和已有连接都应留在本机。
+    held = Held(ENTRIES[1], HELD_PER_ENTRY)
+    members[1].set(lag_bytes=LAG_THRESHOLD_BYTES + 1)
+    time.sleep(2.5)
+    members[1].set(lag_bytes=0)
+    time.sleep(2.5)
+    brief_failure_open = held.open_count()
+    held.close()
     baseline_end = time.monotonic()
     baseline = {entry['name']: summary(probes.window(entry['name'], 0, baseline_end), entry['local']) for entry in ENTRIES}
     lagging, stopped = members[1], members[2]
@@ -386,7 +399,8 @@ def main():
     switched = switchovers(members, probes, int(os.environ.get('DRILL_CYCLES', '20')))
     probes.running = False
     limits = all_replicas_lag(members)
-    print(json.dumps({'baseline': baseline, 'local_lagging': lag, 'local_stopped': stop, 'primary_down': down,
+    print(json.dumps({'brief_failure_held': HELD_PER_ENTRY, 'brief_failure_open': brief_failure_open,
+                      'baseline': baseline, 'local_lagging': lag, 'local_stopped': stop, 'primary_down': down,
                       'primary_process_dead': dead,
                       'switchovers': switched, 'all_replicas_lag': limits,
                       'lag_queries': sorted({value for member in members for value in member.lag_queries})}), flush=True)

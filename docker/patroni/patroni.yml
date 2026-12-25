@@ -1,11 +1,11 @@
 # Patroni 配置模板(美元符占位由 render.py 用环境变量替换)。
-# 租约 30 秒、每 10 秒续一次;wal_log_hints 开(pg_rewind 需要);同步提交;回调只写日志。
+# 租约 120 秒、每 10 秒续一次;wal_log_hints 开(pg_rewind 需要);异步复制;回调只写日志。
 scope: "$PT_SCOPE"
 namespace: /one/
 name: "$PT_NAME"
 
 # REST 口:TLS + 必须出示同一 CA 签发的客户端证书(verify_client: required),写类请求(切换 / 改配置)另需口令。
-# 证书由 tls/gen-certs.sh 生成,挂在 /tls,入口脚本拷到 /etc/patroni/tls。
+# 证书由 tls/gen-certs.sh 生成,挂在 /tls,发布时拷到 /etc/patroni/tls。
 restapi:
   listen: 0.0.0.0:$PT_REST_LISTEN_PORT
   connect_address: "$PT_HOST:$PT_REST_PORT"
@@ -56,14 +56,12 @@ bootstrap:
     - host all all 0.0.0.0/0 scram-sha-256
     - host all all ::0/0 scram-sha-256
   dcs:
-    ttl: 30
+    ttl: 120
     loop_wait: 10
     retry_timeout: 10
-    maximum_lag_on_failover: 1048576
-    # 同步提交:缺省 quorum(任一从库确认才算提交,单机故障不丢已确认的写入);迁移期(备用集群)render.py 置 false,切主时 edit-config 一并打开。
-    synchronous_mode: $PT_SYNC
-    synchronous_node_count: 1
-    # 投票组整体不可用时保持现主;租约 30 秒 / 每 10 秒续一次。
+    maximum_lag_on_failover: 134217728
+    synchronous_mode: false
+    # 投票组整体不可用时保持现主;租约 120 秒 / 每 10 秒续一次。
     failsafe_mode: true
     # 一台机器整机离线后,主库替它保留同步位置多久(Patroni 默认 30 分钟,过了回来只能整库重拷)。
     # 留一天:停机维护、机房故障后回来自己追上;占用的流水仍受下面的保留上限约束。
@@ -86,7 +84,7 @@ bootstrap:
         # 原 compose 的启动参数(realtime 轮询查询不进日志)
         log_min_messages: fatal
         wal_log_hints: "on"
-        # 一台从库悄悄断网时,等待同步确认的提交最多卡这么久(默认 60 秒)。
+        # 一台从库悄悄断网时,发送端与接收端在超时后断开(默认 60 秒)。
         wal_sender_timeout: 10s
         wal_receiver_timeout: 10s
         # 主库替每台从库保留的未取走流水上限。镜像自带 4GB(给单机配的):流水突增时一两分钟就超,
@@ -134,7 +132,7 @@ postgresql:
     - supabase_map postgrest authenticator
     - supabase_map adminapi postgres
   callbacks:
-    on_role_change: /opt/patroni/on-role-change.sh
+    on_role_change: /etc/patroni/on-role-change.sh
 
 tags:
   nofailover: $PT_NOFAILOVER

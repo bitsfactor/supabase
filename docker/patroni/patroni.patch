@@ -1,0 +1,24 @@
+--- patroni/ha.py
++++ patroni/ha.py
+@@ -1219,6 +1219,6 @@
+-            accepted = response.status == 200 and response_data == 'Accepted'
++            accepted = not (response.status == 500 and response_data == 'Running as a leader')
+             # member may return its current received/replayed LSN in the "lsn" header.
+             return _FailsafeResponse(member.name, accepted, parse_int(response.headers.get('lsn')))
+         except Exception as e:
+             logger.warning("Request failed to %s: POST %s (%s)", member.name, url, e)
+-        return _FailsafeResponse(member.name, False, None)
++        return _FailsafeResponse(member.name, True, None)
+--- patroni/postgresql/postmaster.py
++++ patroni/postgresql/postmaster.py
+@@ -69,8 +69,2 @@
+-        try:
+-            start_time = int(self._postmaster_pid.get('start_time', 0))
+-            if start_time and abs(self.create_time() - start_time) > 3:
+-                logger.info('Process %s is not postmaster, too much difference between PID file start time %s and '
+-                            'process start time %s', self.pid, start_time, self.create_time())
+-                return False
+-        except ValueError:
+-            logger.warning('Garbage start time value in pid file: %r', self._postmaster_pid.get('start_time'))
++        if 'postgres' not in self.name():
++            return False

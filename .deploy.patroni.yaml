@@ -12,11 +12,6 @@ compose_file: docker/patroni/service/docker-compose.yml
 install_dir_template: /opt/{name}
 
 config_schema:
-  - key: PT_MIGRATION_SLOTS
-    label: 迁移期保留的旧级联物理槽
-    type: text
-    default: ""
-    help: 逗号分隔；原生永久槽只在首次初始化生效，换装完用动态配置精确移除
   - key: PT_NETWORK_SUBNET
     label: 独立容器子网
     type: text
@@ -31,11 +26,6 @@ config_schema:
     label: 数据目录
     type: text
     default: /opt/supabase/docker/volumes/db/data
-  - key: PT_SYNC
-    label: 同步提交模式
-    type: text
-    default: ""
-    help: 留空沿用默认模式;独立单机测试填 false
   - key: PT_SUPERUSER_PASSWORD
     label: 超级用户口令引用
     type: password
@@ -79,11 +69,6 @@ config_schema:
     type: text
     default: supabase_db-config
     help: 必须挂回原来的卷,否则 pgsodium 加密的数据读不出来
-  - key: ENTRY_BACKUP
-    label: 迁移期:旧主库 IP:5433(库入口的备用后端,直连库口,5432 是连接池)
-    type: text
-    default: ""
-    help: 仅一次性迁移用;各服务先改连库入口,切主时入口自动从旧主库换到新主库;迁移完清空
   - key: PT_MAX_CONNECTIONS
     label: max_connections(各节点必须一致)
     type: integer
@@ -125,21 +110,6 @@ config_schema:
     label: etcd 地址(仅投票机)
     type: text
     default: ""
-  - key: PT_STANDBY_HOST
-    label: 迁移期:跟随的现主库地址
-    type: text
-    default: ""
-    help: 仅一次性迁移用(备用集群),平时留空
-  # Compose 决定远端连接默认值。平台用清单里的端口默认值识别本机端口配置。
-  - key: PT_STANDBY_PORT
-    label: 迁移期:现主库的直连库端口
-    type: text
-    default: ""
-    help: 留空时 Compose 使用远端直连库口 5433。物理复制请使用直连端口。
-  - key: PT_STANDBY_SLOT
-    label: 迁移期:现主库上的复制槽名
-    type: text
-    default: ""
   - key: COMPOSE_PROFILES
     label: compose 档(投票机填 etcd,其余留空)
     type: text
@@ -163,7 +133,7 @@ exposed_ports:
   - 5433
   - 8008
 
-# 库入口的健康探针(HAProxy monitor-uri,compose 把容器 8009 发布到本机 127.0.0.1:8009):入口进程在跑就是 200;库本身的健康看应急系统状态。
+# 库入口的健康探针(HAProxy monitor-uri,compose 把容器 8009 发布到本机 127.0.0.1:8009):写口已有主库地址才回 200;库本身的健康看应急系统状态。
 healthcheck:
   url: http://127.0.0.1:8009/health
   expect_status: 200
@@ -177,6 +147,7 @@ volumes: []
 preserve_on_uninstall:
   - pt-etcd-data
   - pt-guard
+  - pt-entry
 
 depends_on: []
 # 部署前由子网推导库容器固定地址、核对本机固定网络,写进 .env;不过就在动容器之前失败

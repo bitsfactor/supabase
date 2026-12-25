@@ -12,16 +12,16 @@ services:
     container_name: pt-etcd-${SBX_M}
     ports: !reset []
     networks: {sbx: {ipv4_address: "${ETCD_IP}"}}
+  release:
+    container_name: pt-release-${SBX_M}
+    networks: [sbx]
+    environment:
+      PT_PG_PORT: "5432"
   db:
     container_name: pt-db-${SBX_M}
     ports: !reset []
-    cap_add: [NET_ADMIN]
-    environment:
-      PT_TEST_PG_REDIRECT: "5433"
-    volumes: !override
+    volumes:
       - data:/var/lib/postgresql/data
-      - db-config:/etc/postgresql-custom
-      - pt-tls:/tls:ro
     networks: !override {sbx: {ipv4_address: "${SBX_DB_IP}"}}
   ha:
     container_name: pt-ha-${SBX_M}

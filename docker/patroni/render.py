@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""渲染 Patroni 配置:patroni.yml 里的 $VAR 用环境变量替换,再按环境变量加上可选的「备用集群」块。"""
+"""渲染 Patroni 配置:patroni.yml 里的 $VAR 用环境变量替换。"""
 import os
 import re
 import string
@@ -21,14 +21,6 @@ class Env(dict):
         raise SystemExit(f"render.py: environment variable {key} is required")
 
 
-def parse_migration_slots(value: str) -> list:
-    """迁移物理槽名单；空字符串表示无保留项，其余逐项严格验证。"""
-    names = value.split(',') if value else []
-    if any(not re.fullmatch(r"[a-z0-9_]{1,63}", name) for name in names):
-        raise ValueError("PT_MIGRATION_SLOTS contains an invalid physical slot name")
-    return names
-
-
 def invalid_password_fields(values: dict) -> list:
     """认证口令只允许至少16位ASCII字母数字及._-；只返回非法键名。"""
     invalid = []
@@ -48,9 +40,6 @@ def render_configuration(template_text: str, values: dict) -> str:
         raise ValueError('render.py: invalid password fields: ' + ', '.join(invalid))
     import yaml
     env = Env(values)
-    standby_host = values.get("PT_STANDBY_HOST", "")
-    # 同步提交(任一从库确认即可,quorum)是生产缺省;迁移期整个集群是备用集群,不支持同步,切主时那条 edit-config 一并打开。
-    env["PT_SYNC"] = values.get("PT_SYNC") or ("false" if standby_host else "quorum")
     visited = set()
     def substitute(node):
         if id(node) in visited:
@@ -78,19 +67,6 @@ def render_configuration(template_text: str, values: dict) -> str:
         configuration = yaml.safe_load(yaml.serialize(root))
     except yaml.YAMLError:
         raise ValueError("render.py: invalid YAML configuration") from None
-    # 逐台接管时，尚未换装的级联从库仍持有旧槽；由原生永久槽保住它。
-    try:
-        migration_slots = parse_migration_slots(values.get("PT_MIGRATION_SLOTS", ""))
-    except ValueError as error:
-        raise SystemExit("render.py: " + str(error)) from error
-    if migration_slots:
-        configuration["bootstrap"]["dcs"]["slots"] = {name: {"type": "physical"} for name in migration_slots}
-    if standby_host:
-        # 迁移期:整个 Patroni 集群先当旧主库的「备用集群」,切主时再摘掉这一块(见 drills/01-migrate.sh)。
-        block = {"host": standby_host, "port": int(values.get("PT_STANDBY_PORT", "5433"))}
-        if values.get("PT_STANDBY_SLOT"):
-            block["primary_slot_name"] = values["PT_STANDBY_SLOT"]
-        configuration["bootstrap"]["dcs"]["standby_cluster"] = block
     try:
         return yaml.safe_dump(configuration, default_flow_style=False)
     except yaml.YAMLError:

@@ -66,12 +66,13 @@ services:
       - --auto-compaction-mode=periodic
       - --auto-compaction-retention=1h
   db:
-    build: {context: .., dockerfile: Dockerfile}
-    image: one-patroni:15.8.1.085-p4.1.1
+    image: supabase/postgres:15.8.1.085@sha256:af083ef64d0408c8f098ee6f5c364a59b26f36fbc0f3a334a62c5c1d57362e9b
+    entrypoint: ["/usr/bin/python3", "-u", "/opt/supervise.py"]
     container_name: pt-db
+    labels: {patroni.supervisor: "${PT_SUPERVISOR_HASH:?derived by pre-deploy.sh}"}
     restart: unless-stopped
     sysctls: *dead_peer_sysctls
-    depends_on: {tls-init: {condition: service_completed_successfully}}
+    depends_on: {release: {condition: service_completed_successfully}}
     shm_size: 16gb
     # 停库要等库自己关完(关库时写检查点):超时被强杀,下次启动要做崩溃恢复,离开成员登记更久。
     # 线上脏页多,docker 默认的 10 秒不够;120 秒是上限,不是等待时长:关完就走。
@@ -84,7 +85,20 @@ services:
     volumes:
       - ${PT_DATA_DIR:-/opt/supabase/docker/volumes/db/data}:/var/lib/postgresql/data
       - db-config:/etc/postgresql-custom      # 原 supabase 的 db-config 卷:里面有 pgsodium 根密钥,必须挂回同一个卷
-      - pt-tls:/tls:ro
+      - pt-releases:/releases
+      - ../supervise.py:/opt/supervise.py:ro
+      - ../pgsodium-key.sh:/opt/pgsodium-key.sh:ro
+    environment:
+      PATH: /etc/patroni/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/nix/var/nix/profiles/default/bin
+      PYTHONPATH: /etc/patroni/lib
+      PYTHONDONTWRITEBYTECODE: "1"
+  release:
+    build: {context: .., dockerfile: Dockerfile}
+    image: one-patroni-release:4.1.1
+    container_name: pt-release
+    restart: "no"
+    depends_on: {tls-init: {condition: service_completed_successfully}}
+    volumes: ["pt-tls:/tls:ro", "pt-releases:/releases"]
     environment:
       PT_SCOPE: ${PT_SCOPE:-supabase-main}
       PT_NAME: ${PT_NAME}
@@ -103,13 +117,8 @@ services:
       PT_MAX_WORKER_PROCESSES: ${PT_MAX_WORKER_PROCESSES:-8}
       PT_MAX_LOCKS_PER_TRANSACTION: ${PT_MAX_LOCKS_PER_TRANSACTION:-64}
       PT_MAX_PREPARED_TRANSACTIONS: ${PT_MAX_PREPARED_TRANSACTIONS:-0}
-      PT_STANDBY_HOST: ${PT_STANDBY_HOST:-}      # 迁移期:整个 Patroni 集群先当现主库的备用集群(切主时 edit-config 去掉)
-      PT_STANDBY_PORT: ${PT_STANDBY_PORT:-5433}      # 直连库端口(5432 是连接池)
-      PT_PGSODIUM_ROOT_KEY: ${PT_PGSODIUM_ROOT_KEY:-}      # 可选;空值不管理原卷密钥,启用加密前必须统一
-      PT_STANDBY_SLOT: ${PT_STANDBY_SLOT:-}
-      PT_MIGRATION_SLOTS: ${PT_MIGRATION_SLOTS:-}
+      PT_PGSODIUM_ROOT_KEY: ${PT_PGSODIUM_ROOT_KEY:-}
       PT_NOSYNC: ${PT_NOSYNC:-false}
-      PT_SYNC: ${PT_SYNC:-}      # 空 = 生产缺省 quorum(任一从库确认才算提交);迁移期(有 PT_STANDBY_HOST)自动为 false
   ha:
     build: {context: .., dockerfile: Dockerfile.haproxy}
     image: one-patroni-haproxy:2.8
@@ -118,7 +127,7 @@ services:
     sysctls: *dead_peer_sysctls
     depends_on: {tls-init: {condition: service_completed_successfully}}
     ports: ["5000:5000", "5001:5001", "127.0.0.1:8009:8009"]      # 5000 = 写口,5001 = 读口,8009 = 平台健康探针(只对本机开放)
-    volumes: ["pt-tls:/tls:ro"]
+    volumes: ["pt-tls:/tls:ro", "pt-entry:/var/lib/entry"]
     mem_limit: 256m
     environment:
       ENTRY_PORT: "5000"
@@ -130,8 +139,7 @@ services:
       ENTRY_LOCAL_DB_PORT: *database_container_port
       ENTRY_LOCAL_API_PORT: *api_container_port
       PT_SCOPE: ${PT_SCOPE:-supabase-main}
-      PT_ETCD_HOSTS: ${PT_ETCD_HOSTS}      # 非投票机也要能读 etcd(confd 盯成员表)
-      ENTRY_BACKUP: ${ENTRY_BACKUP:-}      # 仅迁移期:旧主库 IP:端口,当备用后端(迁移完清空)
+      PT_ETCD_HOSTS: ${PT_ETCD_HOSTS}
   guard:
     profiles: [guard]
     image: one-patroni-haproxy:2.8
@@ -141,8 +149,10 @@ services:
     volumes: ["pt-guard:/guard"]
     mem_limit: 128m
 volumes:
+  pt-releases:
   pt-tls:
   pt-etcd-data:
   pt-guard:
+  pt-entry:
   # 同名卷已存在(原 supabase 的)就沿用,没有(全新机器)就创建;不设 external,否则新机器部署会因缺卷失败
   db-config: {name: "${PT_DB_CONFIG_VOLUME:-supabase_db-config}"}
