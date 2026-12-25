@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import uuid
 
 import yaml
 
@@ -54,7 +55,7 @@ def check_start(configuration, environment, scratch):
         for _ in range(60):
             if manager.poll() is not None or voter.poll() is not None:
                 raise SystemExit('candidate failed to start')
-            failure = probe('liveness')
+            failure = probe(environment['PT_REST_LISTEN_PORT'], 'liveness')
             if failure is None:
                 return
             time.sleep(0.2)
@@ -104,7 +105,13 @@ def publish():
         if not target.exists():
             directory.rename(target)
         os.utime(target)
-        select_version(CURRENT, name)
+        # 内容目录可复用。每次发布的链接名独立，重启和文件编号复用都不影响判断。
+        previous = os.readlink(CURRENT) if CURRENT.is_symlink() else None
+        publication = RELEASES / f'.publication-{uuid.uuid4()}'
+        publication.symlink_to(name)
+        select_version(CURRENT, publication.name)
+        if previous and previous.startswith('.publication-'):
+            (RELEASES / previous).unlink()
         print(f'published {name}')
         protected = {target, ACCEPTED.resolve()}
         versions = sorted((path for path in RELEASES.iterdir() if len(path.name) == 64 and path.is_dir()),

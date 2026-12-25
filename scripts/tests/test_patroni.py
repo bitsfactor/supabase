@@ -78,6 +78,13 @@ class PatroniTests(unittest.TestCase):
             self.assertIn('host replication postgres 0.0.0.0/0 scram-sha-256', rules)
             self.assertIn('host replication postgres ::/0 scram-sha-256', rules)
 
+    def test_release_uses_database_image_and_management_port(self):
+        compose = yaml.safe_load((PATRONI / 'service/docker-compose.yml').read_text())
+        database, release = (compose['services'][name] for name in ('db', 'release'))
+        self.assertEqual(release['build']['args']['DATABASE_IMAGE'], database['image'])
+        for service in (database, release):
+            self.assertEqual(service['environment']['PT_REST_LISTEN_PORT'], compose['x-api-container-port'])
+
     def test_database_and_entry_share_one_dead_peer_detection(self):
         services = yaml.safe_load((PATRONI / 'service/docker-compose.yml').read_text())['services']
         self.assertEqual(services['db']['sysctls'], services['ha']['sysctls'])

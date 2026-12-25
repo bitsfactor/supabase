@@ -2,12 +2,11 @@
 """库容器在固定网络上的地址:只有子网一项配置,地址按约定由子网推导(子网里最后一个可用地址)。
 
 部署钩子(pre-deploy.sh)在 docker compose 动任何容器之前运行:
-  fixed-address.py prepare <环境文件>
+  fixed-address.py prepare <环境文件> [KEY=VALUE ...]
 子网取自进程环境里的 PT_NETWORK_SUBNET(平台跑钩子时把本次部署的配置放进钩子的环境,与写进环境文件的是同一份取值;
 本脚本不解析环境文件)。推导地址,对照本机已有的固定网络核对,通过后把 PT_DB_ADDRESS 写进环境文件
 (编排文件里库容器的固定地址与入口连本机库的地址都取它)。任何一项不过就报错退出,编排文件不会被执行,旧容器原样在跑。
 """
-import hashlib
 import ipaddress
 import json
 import os
@@ -58,8 +57,8 @@ def check_existing_network(subnet_text, address, network):
 
 
 def with_derived_values(environment_text, values):
-    """环境文件中更新固定地址与看护文件摘要,其余行原样。
-    行只按换行符拆分(值里的其它控制字符原样保留);新行用平台写环境文件的写法(KEY="值"),这两项里没有要转义的字符。"""
+    """环境文件中更新固定地址与钩子传来的派生值,其余行原样。
+    行只按换行符拆分(值里的其它控制字符原样保留);新行用平台写环境文件的写法(KEY="值"),派生值里没有要转义的字符。"""
     body = environment_text[:-1] if environment_text.endswith('\n') else environment_text
     lines = [line for line in body.split('\n') if line.partition('=')[0] not in values] if body else []
     return '\n'.join(lines + [f'{key}="{value}"' for key, value in values.items()]) + '\n'
@@ -74,19 +73,14 @@ def inspect_network():
     return json.loads(result.stdout)[0]
 
 
-def prepare(environment_path, subnet_text):
+def prepare(environment_path, subnet_text, values):
     if not subnet_text:
         raise FixedAddressError(f'{SUBNET_KEY} is missing from the deploy configuration')
     address = database_address(subnet_text)
     check_existing_network(subnet_text, address, inspect_network())
     temporary = environment_path.with_name(environment_path.name + '.fixed-address')
     # 按字节读写:文本方式读会把值里的回车当成换行
-    # 编排只比较挂载路径，看护内容变更必须也经过重建检查。
-    source = Path(__file__).resolve().parents[1]
-    digest = hashlib.sha256()
-    for name in ('supervise.py', 'pgsodium-key.sh'):
-        digest.update((source / name).read_bytes())
-    values = {ADDRESS_KEY: address, 'PT_SUPERVISOR_HASH': digest.hexdigest()}
+    values[ADDRESS_KEY] = address
     temporary.write_bytes(with_derived_values(environment_path.read_bytes().decode(), values).encode())
     temporary.chmod(environment_path.stat().st_mode & 0o777)
     temporary.replace(environment_path)
@@ -94,10 +88,10 @@ def prepare(environment_path, subnet_text):
 
 
 def main(arguments):
-    if len(arguments) != 2 or arguments[0] != 'prepare':
-        sys.exit('usage: fixed-address.py prepare <environment file>')
+    if len(arguments) < 2 or arguments[0] != 'prepare':
+        sys.exit('usage: fixed-address.py prepare <environment file> [KEY=VALUE ...]')
     try:
-        prepare(Path(arguments[1]), os.environ.get(SUBNET_KEY, ''))
+        prepare(Path(arguments[1]), os.environ.get(SUBNET_KEY, ''), dict(item.split('=', 1) for item in arguments[2:]))
     except FixedAddressError as error:
         sys.exit(f'fixed-address: {error}')
 

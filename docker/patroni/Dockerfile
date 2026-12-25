@@ -1,5 +1,6 @@
 # 只构建发布容器。与库容器共用解释器和系统库版本。
-FROM supabase/postgres:15.8.1.085@sha256:af083ef64d0408c8f098ee6f5c364a59b26f36fbc0f3a334a62c5c1d57362e9b
+ARG DATABASE_IMAGE
+FROM ${DATABASE_IMAGE}
 RUN apt-get update && apt-get install -y --no-install-recommends python3-pip python3-dev \
  && pip3 install --no-cache-dir -U pip \
  && pip3 install --no-cache-dir --no-compile --target=/bundle/lib "patroni[etcd3]==4.1.1" psycopg2-binary \

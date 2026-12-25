@@ -14,6 +14,7 @@ import urllib.request
 RELEASES = Path('/releases')
 CURRENT = RELEASES / 'current'
 ACCEPTED = RELEASES / 'accepted'
+REJECTED = RELEASES / 'rejected'
 LOCAL = Path('/etc/patroni')
 
 
@@ -28,11 +29,11 @@ def select_version(link, version):
     pending.replace(link)
 
 
-def probe(path):
+def probe(port, path):
     try:
         context = ssl.create_default_context(cafile=str(LOCAL / 'tls/ca.crt'))
         context.load_cert_chain(LOCAL / 'tls/node.crt', LOCAL / 'tls/node.key')
-        with urllib.request.urlopen('https://localhost:8008/' + path, context=context, timeout=1) as response:
+        with urllib.request.urlopen(f'https://localhost:{port}/{path}', context=context, timeout=1) as response:
             return None if response.status == 200 else response.reason
     except (OSError, http.client.HTTPException) as error:
         return str(error)
@@ -70,23 +71,28 @@ def supervise(stopping):
         directory.mkdir(exist_ok=True)
         shutil.chown(directory, 'postgres', 'postgres')
     Path('/var/run/postgresql').chmod(0o3775)
-    rejected = None
     process = version = None
     while not stopping.is_set():
         process = reap(process)
-        # 每次发布都原子替换链接。即使内容相同，新链接与被替换的链接也有不同的 inode。
-        publication = CURRENT.lstat().st_ino
-        if publication != rejected:
-            rejected = None
+        publication = os.readlink(CURRENT)
         accepted = ACCEPTED.resolve() if ACCEPTED.exists() else None
-        target = accepted if rejected is not None else CURRENT.resolve(strict=True)
+        if REJECTED.is_symlink() and os.readlink(REJECTED) == publication:
+            target = accepted
+        else:
+            try:
+                target = (RELEASES / publication).resolve(strict=True)
+            except FileNotFoundError:
+                # 新一次发布刚清理了旧链接，重新读 current。
+                if publication != os.readlink(CURRENT):
+                    continue
+                raise
         if version != target:
             key = (target / 'root-key').read_text()
             result = subprocess.run(['/opt/pgsodium-key.sh'], env=dict(os.environ, PT_PGSODIUM_ROOT_KEY=key))
             if result.returncode:
                 if not accepted or accepted == target:
                     result.check_returncode()
-                rejected = publication
+                select_version(REJECTED, publication)
                 print(f'{target.name} root key rejected, rollback to {accepted.name}')
                 continue
             if process:
@@ -105,12 +111,12 @@ def supervise(stopping):
             process = subprocess.Popen(['gosu', 'postgres', './entrypoint.sh'], cwd=version)
 
         if accepted != version:
-            failure = probe('readiness')
-            if failure is None:
+            failure = probe(os.environ['PT_REST_LISTEN_PORT'], 'health')
+            if failure is None and process.poll() is None:
                 select_version(ACCEPTED, version.name)
                 print(f'manager {process.pid} ready on {version.name}')
             elif time.monotonic_ns() >= deadline_ns:
-                rejected = publication
+                select_version(REJECTED, publication)
                 print(f'{version.name} failed takeover ({failure}), rollback to {accepted.name}')
                 continue
         stopping.wait(1)

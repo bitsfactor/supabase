@@ -9,6 +9,7 @@ up old:四台先装旧版(/drill/patroni-old 与 rwdrill-*:old 镜像,没有部�
 所有对象名带 rwdrill- 前缀,只按精确名字删除;口令与证书现场生成,不碰任何线上密钥。
 """
 import concurrent.futures
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -151,7 +152,8 @@ def use_images(machine, version):
 def install_service(machine, version, environment):
     """检出这个版本的 docker/patroni 到安装目录并写 .env(平台部署每次都重写 .env)。"""
     name = machine_name(machine)
-    run('docker', 'exec', name, 'sh', '-c', f'rm -rf {INSTALL}/docker && mkdir -p {INSTALL}/docker')
+    run('docker', 'exec', name, 'sh', '-c', f'mkdir -p {INSTALL}/docker && cd {INSTALL}/docker && '
+        'if test -d patroni; then mv patroni "$(mktemp -d)/patroni"; fi')
     run('docker', 'cp', str(SOURCES[version]), f'{name}:{INSTALL}/docker/patroni')
     write_environment(machine, environment)
 
@@ -212,7 +214,7 @@ def up(version='test'):
     for machine in MACHINES:
         use_images(machine, version)
         install_service(machine, version, environments[machine])
-        if version == 'test':
+        if (SOURCES[version] / 'service/pre-deploy.sh').exists():
             deploy_hook(machine, environments[machine])
     STATE.write_text(json.dumps({'superuser_password': passwords['PT_SUPERUSER_PASSWORD'],
                                  'rest_password': passwords['PT_REST_PASSWORD'], 'environments': environments}))
@@ -317,6 +319,7 @@ class Sampler(threading.Thread):
     def stop(self):
         self.halt.set()
         self.join(10)
+        self.fleet.samples[self.port].append(self.records)
         return self.records
 
 
@@ -356,6 +359,7 @@ class PoolWriter(threading.Thread):
     def stop(self):
         self.halt.set()
         self.join(15)
+        self.fleet.samples[WRITE_PORT].append(self.records)
         return self.records
 
 
@@ -538,6 +542,243 @@ def stop_all(threads):
 
 
 # ---------------- 场景 ----------------
+
+def database_process(machine):
+    return on_machine(machine, 'exec', 'pt-db', 'head', '-1', '/var/lib/postgresql/data/postmaster.pid').strip()
+
+
+def versions(machine):
+    paths = on_machine(machine, 'exec', 'pt-db', 'readlink', '-f', '/releases/current', '/releases/accepted', '/etc/patroni')
+    return [Path(path).name for path in paths.splitlines()]
+
+
+def publish(machine, changes):
+    environment = {**load_state()['environments'][machine], **changes}
+    write_environment(machine, environment)
+    deploy_hook(machine, environment)
+    result = platform_step(machine, f'docker compose --env-file .env -f {COMPOSE_FILE} -p patroni up -d --no-build db')
+    return result.returncode
+
+
+def scenario_lagging_release(fleet):
+    leader, replicas = roles()
+    target = replicas[0]
+    before = versions(target)
+    maximum = yaml.safe_load(patronictl(leader, 'show-config'))['maximum_lag_on_failover']
+    load = traffic(fleet)
+    start_pools(load)
+    block_replication(target, leader, True)
+    try:
+        fill_wal(fleet, leader, maximum // 1048576 + 16)
+        lag = replica_lag_bytes(fleet, leader, target)
+        result = publish(target, {'PT_MAX_CONNECTIONS': '2013'})
+        return {'exit': result, 'before': before, 'after': versions(target), 'maximum': maximum,
+                'lag': lag, 'remaining': replica_lag_bytes(fleet, leader, target)}
+    finally:
+        stop_traffic(load)
+        block_replication(target, leader, False)
+        fleet.sql(leader, 'truncate drill_fill')
+        wait_members(list(MACHINES))
+
+
+def failed_release(machine):
+    # 只在真库的数据目录放阻塞标记。试启动无数据卷，重发时用同一个镜像。
+    run('docker', 'exec', '-i', machine_name(machine), 'docker', 'build', '-t', 'one-patroni-release:4.1.1', '-',
+        input_bytes=b"""FROM rwdrill-patroni:test
+RUN sed -i '2i if [ -e "$PGDATA/drill-hold" ]; then exec sleep 90; fi' /bundle/entrypoint.sh
+""")
+    on_machine(machine, 'exec', 'pt-db', 'touch', '/var/lib/postgresql/data/drill-hold')
+    previous = versions(machine)[1]
+    started = now()
+    result = publish(machine, {})
+    elapsed = round((now() - started) * 1000)
+    message = run('docker', 'exec', machine_name(machine), 'sh', '-c', 'docker logs pt-release 2>&1 | tail -1')
+    failed = versions(machine)
+    timestamps = [datetime.fromisoformat(line.split()[0].replace('Z', '+00:00'))
+                  for line in on_machine(machine, 'logs', '--timestamps', 'pt-db').splitlines()
+                  if f'starting {failed[0]}' in line or f'{failed[0]} failed takeover' in line]
+    return {'exit': result, 'deployment_ms': elapsed, 'message': message.strip(), 'previous': previous, 'failed': failed,
+            'rollback_ms': round((timestamps[-1] - timestamps[-2]).total_seconds() * 1000)}
+
+
+def scenario_rejected_restart(fleet):
+    _, replicas = roles()
+    target = replicas[-1]
+    load = traffic(fleet)
+    start_pools(load)
+    result = failed_release(target)
+    # 首行输出可能早于 Docker 记录 StartedAt，只比较重启前后新增的启动行。
+    previous = on_machine(target, 'logs', 'pt-db').splitlines()
+    on_machine(target, 'restart', 'pt-db')
+    started = now()
+    try:
+        wait_members(list(MACHINES), timeout_seconds=90)
+        fleet.sql(target, 'select 1')
+        result['startup_ms'] = round((now() - started) * 1000)
+        added = on_machine(target, 'logs', 'pt-db').splitlines()[len(previous):]
+        result['starts'] = [line.split()[1] for line in added if line.startswith('starting ')]
+        result['after'] = versions(target)
+        return result
+    finally:
+        on_machine(target, 'exec', 'pt-db', 'unlink', '/var/lib/postgresql/data/drill-hold')
+        stop_traffic(load)
+        use_images(target, 'test')
+
+
+def scenario_live_release(fleet):
+    """同一主库连续换五次版本。管理程序每次都要换，数据库和长读连接保留。"""
+    leader, _ = roles()
+    held = [connection for machine in MACHINES for connection in hold(fleet, machine, READ_PORT, 2)]
+    load = traffic(fleet)
+    start_pools(load)
+    started = now()
+    history = [versions(leader)[1]]
+    processes = [database_process(leader)]
+    try:
+        for _ in range(5):
+            if publish(leader, {'PT_NOSYNC': 'true' if len(history) % 2 else 'false'}):
+                raise RuntimeError('live release failed')
+            history.append(versions(leader)[1])
+            processes.append(database_process(leader))
+        return {'versions': history, 'processes': processes, 'held': held_cut_summary(held, started)}
+    finally:
+        stop_traffic(load)
+        for connection in held:
+            connection.close()
+
+
+def scenario_failed_release(fleet):
+    leader, _ = roles()
+    load = traffic(fleet)
+    start_pools(load)
+    before = database_process(leader)
+    try:
+        result = failed_release(leader)
+        on_machine(leader, 'exec', 'pt-db', 'unlink', '/var/lib/postgresql/data/drill-hold')
+        result['retry_exit'] = publish(leader, {})
+        result['after'] = versions(leader)
+        result['processes'] = [before, database_process(leader)]
+        return result
+    finally:
+        stop_traffic(load)
+        use_images(leader, 'test')
+
+
+def scenario_rejected_key(fleet):
+    leader, _ = roles()
+    previous = versions(leader)[1]
+    before = database_process(leader)
+    load = traffic(fleet)
+    start_pools(load)
+    try:
+        result = publish(leader, {'PT_PGSODIUM_ROOT_KEY': 'invalid'})
+        failed = versions(leader)
+        logs = on_machine(leader, 'logs', 'pt-db')
+        return {'exit': result, 'previous': previous, 'failed': failed,
+                'rejections': logs.count(f'{failed[0]} root key rejected'),
+                'processes': [before, database_process(leader)]}
+    finally:
+        stop_traffic(load)
+        publish(leader, {})
+
+
+def scenario_clock_jump(fleet):
+    leader, _ = roles()
+    before = database_process(leader)
+    load = traffic(fleet)
+    start_pools(load)
+    try:
+        manager = on_machine(leader, 'exec', 'pt-db', 'pgrep', '-f', '/etc/patroni/bin/patroni patroni.yml$').strip()
+        on_machine(leader, 'exec', '-u', 'postgres', 'pt-db', 'python3', '-c', """
+from pathlib import Path
+import os, signal, sys
+path = Path(os.environ['PGDATA']) / 'postmaster.pid'
+lines = path.read_text().splitlines()
+lines[2] = str(int(lines[2]) - 10)
+path.write_text('\\n'.join(lines) + '\\n')
+os.kill(int(sys.argv[1]), signal.SIGKILL)
+""", manager)
+        # 由刚重启的管理程序回答，不使用可能还没过期的登记。
+        on_machine(leader, 'exec', 'pt-db', 'python3', '-c', """
+import os, sys, time
+sys.path.insert(0, '/opt')
+from supervise import probe
+for _ in range(30):
+    if probe(os.environ['PT_REST_LISTEN_PORT'], 'health') is None:
+        break
+    time.sleep(1)
+else:
+    sys.exit('database not recognized')
+""")
+        current = on_machine(leader, 'exec', 'pt-db', 'pgrep', '-f', '/etc/patroni/bin/patroni patroni.yml$').strip()
+        return {'managers': [manager, current], 'processes': [before, database_process(leader)]}
+    finally:
+        stop_traffic(load)
+
+
+def scenario_paused_stop(fleet):
+    leader, replicas = roles()
+    target = replicas[0]
+    image = on_machine(target, 'inspect', '-f', '{{.Config.Image}}', 'pt-db').strip()
+    patronictl(leader, 'pause', '--wait', 'supabase-main')
+    load = traffic(fleet)
+    start_pools(load)
+    try:
+        on_machine(target, 'stop', 'pt-db', timeout_seconds=150)
+        status = on_machine(target, 'inspect', '-f', '{{.State.ExitCode}}', 'pt-db').strip()
+        control = on_machine(target, 'run', '--rm', '--volumes-from', 'pt-db:ro', '-e', 'LC_ALL=C',
+                             '--entrypoint', 'pg_controldata', image)
+        return {'exit': status, 'state': next(line.split(':', 1)[1].strip() for line in control.splitlines()
+                                              if line.startswith('Database cluster state:'))}
+    finally:
+        stop_traffic(load)
+        on_machine(target, 'start', 'pt-db')
+        patronictl(leader, 'resume', '--wait', 'supabase-main')
+        wait_members(list(MACHINES))
+
+
+def scenario_isolated_primary(fleet):
+    """只留下演练客户。先让新主当选，只恢复成员互访，投票组仍不可达。"""
+    leader, replicas = roles()
+    ttl = yaml.safe_load(patronictl(leader, 'show-config'))['ttl']
+    process = database_process(leader)
+    rules = ['OUTPUT -p tcp --dport 2379 -j REJECT']
+    for address in MACHINES.values():
+        rules.extend([f'OUTPUT -d {address} -j REJECT', f'INPUT -s {address} -j REJECT'])
+
+    def firewall(action, changes):
+        commands = ' && '.join(f'iptables {action} {rule}' for rule in changes)
+        on_machine(leader, 'run', '--rm', '--network', 'container:pt-db', '--cap-add', 'NET_ADMIN',
+                   '--entrypoint', 'sh', 'one-patroni-haproxy:2.8', '-ec', commands)
+
+    firewall('-I', rules)
+    started = now()
+    writes = []
+    try:
+        while now() - started < ttl + 60:
+            fleet.sql(leader, "insert into drill_writes(machine) values ('isolated')")
+            if database_process(leader) != process:
+                raise RuntimeError('database restarted during isolation')
+            writes.append(round((now() - started) * 1000))
+            time.sleep(2)
+        elected = running_leaders(replicas[0])
+        firewall('-D', rules[1:])
+        rules = rules[:1]
+        restored = now()
+        while now() - restored < 60:
+            logs = run('docker', 'exec', machine_name(leader), 'sh', '-c', 'docker logs --tail 300 pt-db 2>&1')
+            if 'demoted self because DCS is not accessible' in logs:
+                break
+            time.sleep(1)
+        reply = logs.find(f'Got response from {elected[0]} ') if elected else -1
+        return {'ttl': ttl, 'writes': len(writes), 'first_ms': writes[0], 'last_ms': writes[-1], 'elected': elected,
+                'leader_reply': reply >= 0 and 'Running as a leader' in logs[reply:].splitlines()[0],
+                'demoted_after_reply': logs.find('demoted self because DCS is not accessible') > reply >= 0,
+                'demotion_ms': round((now() - restored) * 1000)}
+    finally:
+        firewall('-D', rules)
+        wait_members(list(MACHINES))
+
 
 def scenario_primary_process_dead(fleet):
     """1. 主库那台只杀数据库进程(选主组件不动):本机入口读口能不能 5 秒内判它下线、读连接退到别的从库。"""
@@ -901,28 +1142,23 @@ def scenario_forced_failovers(fleet, cycles=3):
     windows = []
     for _ in range(cycles):
         leader, _ = roles()
+        # 整机失联也可能触发 etcd 换主。投票组恢复多数后，原租约还能保留一整个有效期。
+        election_timeout = 2 * yaml.safe_load(patronictl(leader, 'show-config'))['ttl'] + 30
         before = entry_processes()
         started = now()
         run('docker', 'network', 'disconnect', NETWORK, machine_name(leader))
-        new_leader, elected_ms = None, None
-        while now() - started < 120 and new_leader is None:
-            for machine in MACHINES:
-                if machine == leader:
-                    continue
-                rows = patroni_members(machine)
-                leaders = [row['Member'] for row in rows if row['Role'] == 'Leader' and row['State'] == 'running']
-                if leaders and leaders[0] != leader:
-                    new_leader, elected_ms = leaders[0], round((now() - started) * 1000)
-                break
+        new_leader = elected_ms = dropped_ms = None
+        watcher = next(name for name in MACHINES if name != leader)
+        while now() - started < election_timeout and (new_leader is None or dropped_ms is None):
+            rows = patroni_members(watcher)
+            elapsed_ms = round((now() - started) * 1000)
+            if rows and dropped_ms is None and all(row['Member'] != leader for row in rows):
+                dropped_ms = elapsed_ms
+            for row in rows:
+                if new_leader is None and row['Member'] != leader and row['Role'] == 'Leader' and row['State'] == 'running':
+                    new_leader, elected_ms = row['Member'], elapsed_ms
             time.sleep(0.5)
         clients = replica_non_read_clients(fleet, [name for name in MACHINES if name not in (leader, new_leader)])
-        # 失联成员掉出登记(选主组件的成员租约到期)之后再接回,掉出与接回都要经过
-        dropped_ms = None
-        while now() - started < 120 and dropped_ms is None:
-            rows = patroni_members(next(m for m in MACHINES if m != leader))
-            if rows and not any(row['Member'] == leader for row in rows):
-                dropped_ms = round((now() - started) * 1000)
-            time.sleep(0.5)
         run('docker', 'network', 'connect', '--ip', MACHINES[leader], NETWORK, machine_name(leader))
         rejoined = now()
         wait_members(list(MACHINES))
@@ -987,10 +1223,12 @@ def scenario_new_replica_while_paused(fleet, megabytes=400):
         leader, _ = roles()
     environment = load_state()['environments'][target]
     compose(target, 'down')
-    run('docker', 'exec', machine_name(target), 'sh', '-c', 'rm -rf /opt/supabase/docker/volumes/db/data')
+    run('docker', 'exec', machine_name(target), 'sh', '-c', 'cd /opt/supabase/docker/volumes/db && mv data "$(mktemp -d ./retired.XXXXXX)/data"')
     # 压不动的随机内容,拷贝时间才由限速决定
     fleet.sql(leader, "insert into drill_fill(pad) select (select string_agg(md5(random()::text || g || i), '') from generate_series(1, 32) i) "
                       "from generate_series(1, %s) g", (megabytes * 1024,))
+    # 先清理造数表，避免拷贝期间自动清理产生的整页日志同时发往三台从库，混进主机流量。
+    fleet.sql(leader, 'vacuum (freeze, analyze) drill_fill')
     patronictl(leader, 'pause', '--wait', 'supabase-main')
     started_before = str(fleet.sql(leader, 'select pg_postmaster_start_time()')[0][0])
     writers = {name: Sampler(fleet, name, WRITE_PORT, 'drill-write', write=True) for name in MACHINES if name != target}
@@ -1461,6 +1699,14 @@ def scenario_upgrade(fleet):
     return result
 
 SCENARIOS = {
+    'live_release': scenario_live_release,
+    'failed_release': scenario_failed_release,
+    'rejected_key': scenario_rejected_key,
+    'clock_jump': scenario_clock_jump,
+    'paused_stop': scenario_paused_stop,
+    'isolated_primary': scenario_isolated_primary,
+    'lagging_release': scenario_lagging_release,
+    'rejected_restart': scenario_rejected_restart,
     'primary_process_dead': scenario_primary_process_dead,
     'local_replica': scenario_local_replica,
     'members_change': scenario_members_change,
@@ -1488,7 +1734,15 @@ def main():
     else:
         fleet = Fleet()
         prepare(fleet)
-        results = {name: SCENARIOS[name](fleet) for name in sys.argv[1:]}
+        results = {}
+        for name in sys.argv[1:]:
+            fleet.samples = {READ_PORT: [], WRITE_PORT: []}
+            started = now()
+            result = SCENARIOS[name](fleet)
+            result['elapsed_ms'] = round((now() - started) * 1000)
+            result['samples'] = {label: summarize([row for group in fleet.samples[port] for row in group], started)
+                                 for label, port in [('read', READ_PORT), ('write', WRITE_PORT)]}
+            results[name] = result
         print(json.dumps(results, ensure_ascii=False))
 
 

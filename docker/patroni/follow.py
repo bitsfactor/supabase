@@ -120,13 +120,17 @@ def routes(records, local, local_address, positions, previous):
     return slots
 
 
-def command(line):
+def exchange(line):
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(1)
         connection.connect('/tmp/haproxy.sock')
         connection.sendall(line.encode() + b'\n')
         with connection.makefile() as stream:
-            reply = stream.read()
+            return stream.read()
+
+
+def command(line):
+    reply = exchange(line)
     # 地址更新会回显变化,其余成功命令只返回换行。
     if not reply or (reply.strip() and not reply.startswith(('IP changed from ', 'no need to change the addr'))):
         raise OSError(f'{line}: {reply!r}')
@@ -157,7 +161,7 @@ def apply(slots, active):
 def main(environment, clock):
     scope, local = environment['PT_SCOPE'], environment['ENTRY_LOCAL_MEMBER']
     local_address = address(environment['ENTRY_LOCAL_ADDRESS'], environment['ENTRY_LOCAL_DB_PORT'], environment['ENTRY_LOCAL_API_PORT'])
-    positions = [line.split()[0] for line in PORTS.read_text().splitlines() if not line.startswith('local ')]
+    positions = None
     context = ssl.create_default_context(cafile='/tls/ca.crt')
     context.load_cert_chain('/tls/node.crt', '/tls/node.key')
     saved = {}
@@ -176,6 +180,21 @@ def main(environment, clock):
     active = {}
     next_ns = clock()
     for records, voters in chain([({}, voters)], updates):
+        if positions is None:
+            try:
+                rows = exchange('show servers state pg_read').splitlines()
+                names = [fields[3] for fields in map(str.split, rows) if len(fields) >= 4 and fields[1] == 'pg_read']
+                if 'local' not in names:
+                    raise OSError('pg_read: missing local server')
+                command(f'clear map {PORTS}')
+                for name in names:
+                    command(f'add map {PORTS} {name} 1')
+                positions = [name for name in names if name != 'local']
+                slots = {name: slot for name, slot in slots.items() if name in names or name == 'writer'}
+            except OSError as error:
+                print(f'entry: positions: {error}')
+                time.sleep(1)
+                continue
         if records:
             try:
                 slots = routes(records, local, local_address, positions, slots)

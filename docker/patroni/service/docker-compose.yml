@@ -66,7 +66,7 @@ services:
       - --auto-compaction-mode=periodic
       - --auto-compaction-retention=1h
   db:
-    image: supabase/postgres:15.8.1.085@sha256:af083ef64d0408c8f098ee6f5c364a59b26f36fbc0f3a334a62c5c1d57362e9b
+    image: &database_image supabase/postgres:15.8.1.085@sha256:af083ef64d0408c8f098ee6f5c364a59b26f36fbc0f3a334a62c5c1d57362e9b
     entrypoint: ["/usr/bin/python3", "-u", "/opt/supervise.py"]
     container_name: pt-db
     labels: {patroni.supervisor: "${PT_SUPERVISOR_HASH:?derived by pre-deploy.sh}"}
@@ -89,11 +89,12 @@ services:
       - ../supervise.py:/opt/supervise.py:ro
       - ../pgsodium-key.sh:/opt/pgsodium-key.sh:ro
     environment:
+      PT_REST_LISTEN_PORT: *api_container_port
       PATH: /etc/patroni/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/nix/var/nix/profiles/default/bin
       PYTHONPATH: /etc/patroni/lib
       PYTHONDONTWRITEBYTECODE: "1"
   release:
-    build: {context: .., dockerfile: Dockerfile}
+    build: {context: .., dockerfile: Dockerfile, args: {DATABASE_IMAGE: *database_image}}
     image: one-patroni-release:4.1.1
     container_name: pt-release
     restart: "no"

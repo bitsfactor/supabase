@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # 先确定固定地址，再让同一套编排工具预演本次对库容器的操作。
 set -euo pipefail
-python3 docker/patroni/service/fixed-address.py prepare .env
+# 编排只比较挂载路径。文件变更也须触发重建检查。
+digest=$(cat docker/patroni/supervise.py docker/patroni/pgsodium-key.sh | sha256sum)
+python3 docker/patroni/service/fixed-address.py prepare .env "PT_SUPERVISOR_HASH=${digest%% *}"
 running=$(docker ps -q --filter 'name=^/pt-db$')
 [ -n "$running" ] || exit 0
 

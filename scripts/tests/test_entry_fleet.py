@@ -31,7 +31,8 @@ DATABASE_IMAGE = yaml.safe_load((PATRONI / 'service/docker-compose.yml').read_te
 PULLED = ('quay.io/coreos/etcd:v3.5.17', 'docker:29-dind', DATABASE_IMAGE.partition('@')[0])
 SCENARIOS = os.environ.get('PATRONI_FLEET_SCENARIOS', 'probe_logging,primary_process_dead,local_replica,members_change,'
                            'entry_without_local_db,primary_container_down,switchovers,forced_failovers,voters_down,'
-                           'local_rebuild,new_replica_while_paused,connection_limits')
+                           'local_rebuild,new_replica_while_paused,connection_limits,lagging_release,rejected_restart,'
+                           'live_release,failed_release,rejected_key,clock_jump,paused_stop,isolated_primary')
 PER_MEMBER_LIMIT = 270
 ENTRIES = 4
 
@@ -64,7 +65,8 @@ class EntryFleetTests(unittest.TestCase):
             if subprocess.run(['docker', 'image', 'inspect', image], capture_output=True).returncode != 0:
                 docker('pull', image)
         for tag, (dockerfile, context) in IMAGES.items():
-            docker('build', '-t', tag, '-f', str(context / dockerfile), str(context), timeout_seconds=1800)
+            args = ['--build-arg', f'DATABASE_IMAGE={DATABASE_IMAGE}'] if dockerfile == 'Dockerfile' else []
+            docker('build', '-t', tag, '-f', str(context / dockerfile), *args, str(context), timeout_seconds=1800)
         docker('build', '-t', RUNNER_IMAGE, '-', input_text=f'FROM {PULLED[1]}\nRUN apk add --no-cache python3 py3-psycopg2 py3-yaml bash\n')
         # 压连接上限时一个进程同时握着上千条连接
         docker('run', '-d', '--name', RUNNER, '--ulimit', 'nofile=65536:65536', '-v', '/var/run/docker.sock:/var/run/docker.sock', '--entrypoint', 'sleep',
@@ -99,6 +101,71 @@ class EntryFleetTests(unittest.TestCase):
         if name not in self.results:
             self.skipTest(f'{name} 未在 PATRONI_FLEET_SCENARIOS 里')
         return self.results[name]
+
+    def test_live_release(self):
+        result = self.scenario('live_release')
+        self.assertEqual(len(result['versions']), 6)
+        for previous, current in zip(result['versions'], result['versions'][1:]):
+            self.assertNotEqual(previous, current)
+        self.assertEqual(len(set(result['processes'])), 1)
+        self.assertEqual(result['held']['cut'], 0)
+        for sample in result['samples'].values():
+            self.assertGreater(sample['attempts'], 0)
+            self.assertEqual(sample['failures'], 0, sample)
+
+    def test_failed_release(self):
+        result = self.scenario('failed_release')
+        self.assertNotEqual(result['exit'], 0)
+        self.assertIn('仍在跑上一版', result['message'])
+        self.assertTrue(30000 <= result['rollback_ms'] < 33000, result)
+        self.assertEqual(result['failed'][1:], [result['previous']] * 2)
+        self.assertNotEqual(result['failed'][0], result['previous'])
+        self.assertEqual(result['retry_exit'], 0)
+        self.assertEqual(result['after'], [result['failed'][0]] * 3)
+        self.assertEqual(len(set(result['processes'])), 1)
+        self.assertEqual(result['samples']['write']['failures'], 0)
+
+    def test_rejected_key(self):
+        result = self.scenario('rejected_key')
+        self.assertNotEqual(result['exit'], 0)
+        self.assertEqual(result['rejections'], 1)
+        self.assertNotEqual(result['failed'][0], result['previous'])
+        self.assertEqual(result['failed'][1:], [result['previous']] * 2)
+        self.assertEqual(len(set(result['processes'])), 1)
+
+    def test_clock_jump(self):
+        result = self.scenario('clock_jump')
+        self.assertNotEqual(*result['managers'])
+        self.assertEqual(*result['processes'])
+        self.assertEqual(result['samples']['write']['failures'], 0)
+
+    def test_paused_stop(self):
+        result = self.scenario('paused_stop')
+        self.assertEqual(result['exit'], '0')
+        self.assertEqual(result['state'], 'shut down in recovery')
+
+    def test_isolated_primary(self):
+        result = self.scenario('isolated_primary')
+        self.assertLess(result['first_ms'], result['ttl'] * 1000)
+        self.assertGreater(result['last_ms'], result['ttl'] * 1000)
+        self.assertEqual(len(result['elected']), 1)
+        self.assertTrue(result['leader_reply'], result)
+        self.assertTrue(result['demoted_after_reply'], result)
+
+    def test_lagging_release(self):
+        result = self.scenario('lagging_release')
+        self.assertGreater(min(result['lag'], result['remaining']), result['maximum'])
+        self.assertEqual(result['exit'], 0)
+        self.assertNotEqual(result['before'][1], result['after'][1])
+        self.assertEqual(len(set(result['after'])), 1)
+
+    def test_rejected_restart(self):
+        result = self.scenario('rejected_restart')
+        self.assertNotEqual(result['exit'], 0)
+        self.assertNotEqual(result['failed'][0], result['previous'])
+        self.assertEqual(result['starts'], [result['previous']])
+        self.assertEqual(result['after'], result['failed'])
+        self.assertLess(result['startup_ms'], 30000)
 
     def test_upgrade_from_running_version(self):
         """旧版升新版(进度稿 §4):部署钩子在动容器之前拦住错误子网;每台库容器重建后在成员登记有效期(30 秒)内重新登记、
@@ -234,7 +301,9 @@ class EntryFleetTests(unittest.TestCase):
     def test_forced_failovers(self):
         """主库那台突然失联 3 次:其余机器同样的判据(失联那台本身连不上,不计);失联成员掉出登记与接回都不引起任何入口重载。"""
         cycles = self.scenario('forced_failovers')['cycles']
+        self.assertEqual(len(cycles), 3)
         for cycle in cycles:
+            self.assertIsNotNone(cycle['elected_ms'], cycle)
             self.assertIsNotNone(cycle['unregistered_ms'], cycle)
             self.assert_no_reload(cycle['entries'])
             cycle['read'] = {machine: row for machine, row in cycle['read'].items() if machine != cycle['old']}

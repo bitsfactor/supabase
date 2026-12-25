@@ -2,8 +2,8 @@
 # 只改名字 / 网络 / 挂载,不发布宿主端口(宿主上有生产服务);其余与生产定义一致。
 # 变量:SBX_M(机器名)、SBX_DB_IP / SBX_HA_IP / SBX_GUARD_IP;ETCD_IP 来自该机的 env。
 # 每台机器的 env 与生产 .env 一样要有 PT_NETWORK_SUBNET 与 PT_DB_ADDRESS(生产编排文件在叠加之前就要取它们的值;
-# 测试机器实际连的是 SBX_DB_IP)。PT_DB_ADDRESS 由生产部署钩子的同一推导写入:
-#   PT_NETWORK_SUBNET=<子网> python3 docker/patroni/service/fixed-address.py prepare <该机 env>
+# 测试机器实际连的是 SBX_DB_IP)。在每台机器的安装目录准备 .env，由部署钩子同时写入地址和看护摘要。
+#   PT_NETWORK_SUBNET=<子网> bash docker/patroni/service/pre-deploy.sh
 services:
   tls-init:
     container_name: pt-tls-init-${SBX_M}
