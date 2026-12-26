@@ -79,8 +79,9 @@ class EntryFleetTests(unittest.TestCase):
         scenarios = SCENARIOS.split(',')
         if FROM_REVISION:
             with tempfile.TemporaryDirectory() as directory:
-                archive = subprocess.run(['git', '-C', str(ROOT), 'archive', FROM_REVISION, 'docker/patroni'], capture_output=True, check=True).stdout
+                archive = subprocess.run(['git', '-C', str(ROOT), 'archive', FROM_REVISION, 'docker/patroni', '.deploy.patroni.yaml'], capture_output=True, check=True).stdout
                 subprocess.run(['tar', '-x', '-C', directory], input=archive, check=True)
+                docker('cp', str(Path(directory) / '.deploy.patroni.yaml'), f'{RUNNER}:/drill/deploy-old.yaml')
                 old = Path(directory) / 'docker/patroni'
                 for tag, dockerfile in OLD_IMAGES.items():
                     docker('build', '-t', tag, '-f', str(old / dockerfile), str(old), timeout_seconds=1800)

@@ -51,17 +51,18 @@ def reap(process):
             process = None
 
 
-def stop_database(process):
+def stop_database(process, pid_file):
     if process and process.poll() is None:
         process.terminate()
         while reap(process):
             time.sleep(0.1)
-    if (Path(os.environ['PGDATA']) / 'postmaster.pid').exists():
+    if pid_file.exists():
         subprocess.run(['gosu', 'postgres', 'pg_ctl', '-m', 'fast', '-w', '-t', '115', 'stop'], check=True)
 
 
-def supervise(stopping):
+def supervise(stopping, clock):
     data = Path(os.environ['PGDATA'])
+    pid_file = data / 'postmaster.pid'
     data.mkdir(exist_ok=True, parents=True)
     shutil.chown(data, 'postgres', 'postgres')
     data.chmod(0o700)
@@ -103,22 +104,22 @@ def supervise(stopping):
                 select_version(ACCEPTED, target.name)
                 accepted = target
             version = target
-            deadline_ns = time.monotonic_ns() + TAKEOVER_SECONDS * 1_000_000_000
+            deadline_ns = clock() + TAKEOVER_SECONDS * 1_000_000_000
             print(f'starting {version.name}')
         if not process:
             process = subprocess.Popen(['gosu', 'postgres', './entrypoint.sh'], cwd=version)
 
         if accepted != version:
-            failure = probe(os.environ['PT_REST_LISTEN_PORT'], 'health')
+            failure = probe(os.environ['PT_REST_LISTEN_PORT'], 'health' if pid_file.exists() else 'liveness')
             if failure is None and process.poll() is None:
                 select_version(ACCEPTED, version.name)
                 print(f'manager {process.pid} ready on {version.name}')
-            elif time.monotonic_ns() >= deadline_ns:
+            elif clock() >= deadline_ns:
                 select_version(REJECTED, publication)
                 print(f'{version.name} failed takeover ({failure}), rollback to {accepted.name}')
                 continue
         stopping.wait(1)
-    stop_database(process)
+    stop_database(process, pid_file)
 
 
 if __name__ == '__main__':
@@ -127,4 +128,4 @@ if __name__ == '__main__':
         signal.signal(command, lambda *_: stopping.set())
     with LIFETIME.open('a') as lifetime:
         fcntl.flock(lifetime, fcntl.LOCK_EX)
-        supervise(stopping)
+        supervise(stopping, time.monotonic_ns)

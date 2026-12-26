@@ -13,7 +13,6 @@ services:
     ports: !reset []
     networks: {sbx: {ipv4_address: "${ETCD_IP}"}}
   release:
-    container_name: pt-release-${SBX_M}
     networks: [sbx]
     environment:
       PT_PG_PORT: "5432"

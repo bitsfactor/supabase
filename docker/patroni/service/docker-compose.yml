@@ -9,7 +9,6 @@ networks:
     ipam:
       config:
         - subnet: ${PT_NETWORK_SUBNET:?set in .deploy.patroni.yaml}
-x-tls: &tls {pt-tls: {}}
 # 库容器内的端口只在这里定义:库(Postgres)与选主组件(Patroni REST)监听它们,发布端口与本机入口连本机库都取它们。
 x-database-container-port: &database_container_port 5432
 x-api-container-port: &api_container_port 8008
@@ -28,7 +27,7 @@ services:
     container_name: pt-tls-init
     restart: "no"
     entrypoint: ["/opt/ha/tls-init.sh"]
-    environment: {TLS_CA_B64: "${TLS_CA_B64}", TLS_CRT_B64: "${TLS_CRT_B64}", TLS_KEY_B64: "${TLS_KEY_B64}"}
+    environment: &certificates {TLS_CA_B64: "${TLS_CA_B64}", TLS_CRT_B64: "${TLS_CRT_B64}", TLS_KEY_B64: "${TLS_KEY_B64}"}
     volumes: ["pt-tls:/tls"]
   etcd:
     profiles: [etcd]
@@ -72,7 +71,6 @@ services:
     labels: {patroni.supervisor: "${PT_SUPERVISOR_HASH:?derived by pre-deploy.sh}"}
     restart: unless-stopped
     sysctls: *dead_peer_sysctls
-    depends_on: {release: {condition: service_completed_successfully}}
     shm_size: 16gb
     # 停库要等库自己关完(关库时写检查点):超时被强杀,下次启动要做崩溃恢复,离开成员登记更久。
     # 线上脏页多,docker 默认的 10 秒不够;120 秒是上限,不是等待时长:关完就走。
@@ -96,11 +94,10 @@ services:
   release:
     build: {context: .., dockerfile: Dockerfile, args: {DATABASE_IMAGE: *database_image}}
     image: one-patroni-release:4.1.1
-    container_name: pt-release
-    restart: "no"
-    depends_on: {tls-init: {condition: service_completed_successfully}}
-    volumes: ["pt-tls:/tls:ro", "pt-releases:/releases"]
+    scale: 0
+    volumes: ["pt-releases:/releases"]
     environment:
+      <<: *certificates
       PT_SCOPE: ${PT_SCOPE:-supabase-main}
       PT_NAME: ${PT_NAME}
       PT_HOST: ${PT_HOST}

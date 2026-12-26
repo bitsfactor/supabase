@@ -13,7 +13,14 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 PATRONI = ROOT / 'docker/patroni'
-
+RELEASE_ENVIRONMENT = {
+    'PT_NAME': 'fixture', 'PT_HOST': '192.0.2.1', 'PT_ETCD_HOSTS': '192.0.2.2:2379',
+    'PT_PG_PORT': '5433', 'PT_REST_PORT': '8008', 'PT_PG_LISTEN_PORT': '5432', 'PT_REST_LISTEN_PORT': '8008',
+    'PT_REST_PASSWORD': 'fixture-auth-18-safe', 'PT_SUPERUSER_PASSWORD': 'fixture-auth-18-safe', 'PT_REPL_PASSWORD': 'fixture-auth-18-safe',
+    'PT_MAX_CONNECTIONS': '100', 'PT_MAX_WAL_SENDERS': '10', 'PT_MAX_REPLICATION_SLOTS': '10', 'PT_MAX_WORKER_PROCESSES': '8',
+    'PT_MAX_LOCKS_PER_TRANSACTION': '64', 'PT_MAX_PREPARED_TRANSACTIONS': '0',
+    'TLS_CA_B64': 'Y2E=', 'TLS_CRT_B64': 'Y3J0', 'TLS_KEY_B64': 'a2V5',
+}
 
 # 平台(one)写环境文件与跑部署钩子的实现;本仓是 one 的子模块,钩子的测试走平台的真实路径
 PLATFORM_DEPLOY = Path(os.environ.get('ONE_PLATFORM_DEPLOY', ROOT.parents[1] / 'src/one/__init__.py'))
@@ -56,15 +63,10 @@ class PatroniTests(unittest.TestCase):
 
     def test_full_configuration_round_trips_yaml_password_values(self):
         renderer = load_module('patroni_full_render', PATRONI / 'render.py')
-        values = {'PT_NAME':'fixture', 'PT_HOST':'192.0.2.1', 'PT_PG_PORT':'5433', 'PT_REST_PORT':'8008', 'PT_PG_LISTEN_PORT':'5432', 'PT_REST_LISTEN_PORT':'8008',
-                  'PT_ETCD_HOSTS':'192.0.2.2:2379', 'PT_REST_PASSWORD':'fixture', 'PT_SUPERUSER_PASSWORD':'fixture',
-                  'PT_REPL_PASSWORD':'fixture', 'PT_MAX_CONNECTIONS':'100', 'PT_MAX_WAL_SENDERS':'10',
-                  'PT_MAX_REPLICATION_SLOTS':'10', 'PT_MAX_WORKER_PROCESSES':'8', 'PT_MAX_LOCKS_PER_TRANSACTION':'64',
-                  'PT_MAX_PREPARED_TRANSACTIONS':'0'}
         for password in ['Valid_Ascii-18.abc', '0123456789abcdef', 'fixture-auth-18-safe']:
             with self.subTest(password=password):
                 configuration = yaml.safe_load(renderer.render_configuration((PATRONI/'patroni.yml').read_text(),
-                    dict(values, PT_REST_PASSWORD=password, PT_SUPERUSER_PASSWORD=password, PT_REPL_PASSWORD=password)))
+                    dict(RELEASE_ENVIRONMENT, PT_REST_PASSWORD=password, PT_SUPERUSER_PASSWORD=password, PT_REPL_PASSWORD=password)))
                 self.assertEqual(configuration['restapi']['authentication']['password'], password)
                 self.assertEqual(configuration['ctl']['authentication']['password'], password)
                 self.assertEqual(configuration['postgresql']['authentication']['superuser']['password'], password)
@@ -82,6 +84,14 @@ class PatroniTests(unittest.TestCase):
         compose = yaml.safe_load((PATRONI / 'service/docker-compose.yml').read_text())
         database, release = (compose['services'][name] for name in ('db', 'release'))
         self.assertEqual(release['build']['args']['DATABASE_IMAGE'], database['image'])
+        self.assertNotIn('depends_on', release)
+        self.assertEqual(release['volumes'], ['pt-releases:/releases'])
+        self.assertLessEqual(compose['services']['tls-init']['environment'].items(), release['environment'].items())
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / 'tls'
+            subprocess.run([PATRONI / 'tls-init.sh', target], check=True, env=RELEASE_ENVIRONMENT)
+            self.assertEqual({file.name: file.read_bytes() for file in target.iterdir()},
+                             {'ca.crt': b'ca', 'node.crt': b'crt', 'node.key': b'key', 'node.pem': b'crtkey'})
         for service in (database, release):
             self.assertEqual(service['environment']['PT_REST_LISTEN_PORT'], compose['x-api-container-port'])
 
@@ -143,7 +153,7 @@ class PatroniTests(unittest.TestCase):
                     (root / 'network.json').write_text(inspected)
                 environment = {**base, 'PT_NETWORK_SUBNET': subnet} if subnet else dict(base)
                 script = (f'set -euo pipefail\nINSTALL_DIR={directory}\ncd {directory}\n'
-                          + platform.render_env_file_block(environment) + platform.render_pre_deploy_block(manifest, environment))
+                          + platform.render_env_file_block(environment) + platform.render_hook_block(manifest, environment, 'pre_deploy'))
                 result = subprocess.run(['bash', '-c', script], capture_output=True, text=True, timeout=10,
                                         env={'PATH': f'{root}/bin:{os.environ["PATH"]}', 'FAKE_NETWORK': str(root / 'network.json')})
                 written = (root / '.env').read_bytes().decode()
@@ -169,7 +179,7 @@ class PatroniTests(unittest.TestCase):
         self.assertTrue(before.startswith(b'db '))
         self.assertEqual(before, after)
 
-    def test_pre_deploy_checks_only_a_database_that_would_be_recreated(self):
+    def test_pre_switch_checks_only_a_database_that_would_be_recreated(self):
         for plan, role, allowed in [('Running', 'unknown', True), ('Recreate', 'in production', False),
                                     ('Recreate', 'in archive recovery', True), ('Recreate', 'stopped', True),
                                     ('Recreate', 'in crash recovery', False), ('Recreate', 'unknown', False)]:
@@ -179,7 +189,7 @@ class PatroniTests(unittest.TestCase):
                 (root / 'bin').mkdir()
                 (root / 'bin/docker').symlink_to(Path(__file__).with_name('fake-docker.sh'))
                 (root / '.env').touch()
-                result = subprocess.run(['docker/patroni/service/pre-deploy.sh'], cwd=root, text=True,
+                result = subprocess.run(['docker/patroni/service/pre-switch.sh'], cwd=root, text=True,
                                         capture_output=True, env={'PATH': f'{root}/bin:{os.environ["PATH"]}',
                                             'PT_NETWORK_SUBNET': '10.254.240.0/28', 'FAKE_NETWORK': 'absent',
                                             'FAKE_DATABASE': 'running', 'FAKE_PLAN': plan, 'FAKE_ROLE': role})
@@ -207,18 +217,8 @@ class PatroniTests(unittest.TestCase):
         self.assertFalse(fields['PT_PGSODIUM_ROOT_KEY'].get('required', False))
 
     def test_render(self):
-        environment = {
-            'PT_NAME': 'fixture', 'PT_HOST': '192.0.2.1',
-            'PT_PG_PORT': '5433', 'PT_REST_PORT': '8008', 'PT_PG_LISTEN_PORT': '5432', 'PT_REST_LISTEN_PORT': '8008',
-            'PT_ETCD_HOSTS': '192.0.2.2:2379',
-            'PT_REST_PASSWORD': 'fixture-auth-18-safe', 'PT_SUPERUSER_PASSWORD': 'fixture-auth-18-safe',
-            'PT_REPL_PASSWORD': 'fixture-auth-18-safe', 'PT_MAX_CONNECTIONS': '100',
-            'PT_MAX_WAL_SENDERS': '10', 'PT_MAX_REPLICATION_SLOTS': '10',
-            'PT_MAX_WORKER_PROCESSES': '8', 'PT_MAX_LOCKS_PER_TRANSACTION': '64',
-            'PT_MAX_PREPARED_TRANSACTIONS': '0',
-        }
         result = subprocess.run([sys.executable, str(PATRONI / 'render.py'), str(PATRONI / 'patroni.yml')],
-                                env=environment, capture_output=True, text=True)
+                                env=RELEASE_ENVIRONMENT, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         configuration = yaml.safe_load(result.stdout)
         settings = configuration['bootstrap']['dcs']

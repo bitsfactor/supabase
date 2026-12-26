@@ -9,6 +9,6 @@ COPY patroni.patch /opt/
 RUN cd /bundle/lib && patch --forward --fuzz=0 -p0 < /opt/patroni.patch
 COPY --from=quay.io/coreos/etcd:v3.5.17 /usr/local/bin/etcd /usr/local/bin/
 COPY entrypoint.sh dcs_initialized.py on-role-change.sh /bundle/
-COPY render.py patroni.yml publish.py supervise.py /opt/
+COPY render.py patroni.yml publish.py supervise.py tls-init.sh /opt/
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/bundle/lib
 ENTRYPOINT ["python3", "-u", "/opt/publish.py"]

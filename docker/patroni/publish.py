@@ -23,10 +23,7 @@ def assemble(directory, environment):
     configuration = render_configuration(Path('/opt/patroni.yml').read_text(), environment)
     (directory / 'patroni.yml').write_text(configuration)
     (directory / 'root-key').write_text(environment.get('PT_PGSODIUM_ROOT_KEY', ''))
-    (directory / 'tls').mkdir()
-    (directory / 'tls').chmod(0o755)
-    for name in ('ca.crt', 'node.crt', 'node.key'):
-        shutil.copyfile(Path('/tls') / name, directory / 'tls' / name)
+    subprocess.run(['/opt/tls-init.sh', directory / 'tls'], env=environment, check=True)
     for path in [directory / 'patroni.yml', *(directory / 'tls').iterdir()]:
         shutil.chown(path, 'postgres', 'postgres')
         path.chmod(0o600)
@@ -65,7 +62,7 @@ def check_start(configuration, environment, scratch):
 def verify(directory):
     select_version(LOCAL, directory)
     environment = dict(os.environ, PYTHONPATH=str(LOCAL / 'lib'))
-    # 首次组建时，投票机与发布容器并行启动。
+    # 首次组建时，已启动的投票机可能还在选主。
     for _ in range(10):
         result = subprocess.run(['gosu', 'postgres', '/usr/bin/python3', 'dcs_initialized.py'],
                                 cwd=directory, env=environment)

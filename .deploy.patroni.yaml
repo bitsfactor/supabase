@@ -3,7 +3,6 @@
 # 与 supabase 同仓(平台的「同仓多服务」约定:本清单叫 .deploy.patroni.yaml),只部署三台库机器 + 以后新加的库机器。
 # 每机配置(service_node_config)放节点身份与证书;服务配置放全舰队共用的项。
 # 部署一次 = 这台机器成为 Patroni 成员:有主就自动从主库拷数据当从库(新库机器就这样加入);坏机恢复后 Patroni 自动倒回 / 重拷。
-# 一次性迁移(把现有 supabase-db 换成本服务)按 docs/db-switchover-smooth-progress.md「迁移清单」逐步做。
 # =============================================================================
 
 service: patroni
@@ -153,3 +152,4 @@ depends_on: []
 # 部署前由子网推导库容器固定地址、核对本机固定网络,写进 .env;不过就在动容器之前失败
 hooks:
   pre_deploy: docker/patroni/service/pre-deploy.sh
+  pre_switch: docker/patroni/service/pre-switch.sh
