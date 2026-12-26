@@ -102,7 +102,7 @@ config_schema:
     type: text
     required: true
   - key: PT_NOFAILOVER
-    label: 禁止本机当主库
+    label: 禁止本机当主库(只对从库生效,已是主库的要先换主)
     type: boolean
     default: "false"
   - key: ETCD_NAME

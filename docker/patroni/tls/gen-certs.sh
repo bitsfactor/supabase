@@ -21,6 +21,7 @@ for m in $MACHINES; do
   openssl ecparam -name prime256v1 -genkey -noout -out "$name.key"
   openssl req -new -key "$name.key" -subj "/CN=$name" -out "$name.csr"
   printf 'basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost%s\n' "$san" > "$name.ext"
+  printf '%s' "${LEAF_EXTRA_EXTENSIONS:-}" >> "$name.ext"
   openssl x509 -req -in "$name.csr" -CA ca.crt -CAkey ca.key -CAcreateserial -sha256 -days "$DAYS" -extfile "$name.ext" -out "$name.crt" 2>/dev/null
   echo "# 每机配置: $name"; echo "TLS_CRT_B64=$(base64 < "$name.crt" | tr -d '\n')"; echo "TLS_KEY_B64=$(base64 < "$name.key" | tr -d '\n')"
 done

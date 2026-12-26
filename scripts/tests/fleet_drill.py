@@ -102,12 +102,10 @@ def load_state():
 
 def generate_certificates():
     # 演练用的 OpenSSL 会自动补上线上节点证书没有的签发者标识。
-    script = (SOURCES['test'] / 'tls/gen-certs.sh').read_text()
-    extensions = 'basicConstraints=CA:FALSE'
-    script = script.replace(extensions, extensions + r'\nauthorityKeyIdentifier=none')
     output = subprocess.run(
-        ['bash', '-s'], input=script, capture_output=True, text=True, check=True, timeout=60,
-        env={**os.environ, 'MACHINES': ' '.join(f'{name}={address}' for name, address in MACHINES.items())}).stdout
+        ['bash', str(SOURCES['test'] / 'tls/gen-certs.sh')], capture_output=True, text=True, check=True, timeout=60,
+        env={**os.environ, 'LEAF_EXTRA_EXTENSIONS': 'authorityKeyIdentifier=none',
+             'MACHINES': ' '.join(f'{name}={address}' for name, address in MACHINES.items())}).stdout
     certificates, machine = {}, None
     for line in output.splitlines():
         if line.startswith('# 每机配置: '):
