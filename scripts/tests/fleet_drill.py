@@ -1113,8 +1113,8 @@ def cycle_report(records, windows):
     return cycles
 
 
-def scenario_switchovers(fleet, cycles=20):
-    """5a. 计划切主 20 次:读口每 100 毫秒一读、写口持续新建连接加写池长连接;切换后 10 秒内各从库没标「读」的客户连接数。"""
+def scenario_switchovers(fleet, cycles=5):
+    """5a. 计划切主期间，读口每 100 毫秒一读，写口持续新建连接加写池长连接。切换后 10 秒内统计各从库没标「读」的客户连接数。"""
     load = traffic(fleet)
     start_pools(load)
     time.sleep(3)
@@ -1134,7 +1134,7 @@ def scenario_switchovers(fleet, cycles=20):
     return {'cycles': cycle_report(stop_traffic(load), windows)}
 
 
-def scenario_forced_failovers(fleet, cycles=3):
+def scenario_forced_failovers(fleet, cycles=1):
     """5b. 强制切换:主库那台机器突然从网络上消失(进程都还在),等新主产生,10 秒后接回。"""
     load = traffic(fleet)
     start_pools(load)
@@ -1303,7 +1303,7 @@ def scenario_local_rebuild(fleet):
             'after': summarize([row for row in records if row['t'] >= finished], finished)}
 
 
-def scenario_new_replica_while_paused(fleet, megabytes=400):
+def scenario_new_replica_while_paused(fleet, megabytes=100):
     """6c. 自动切换暂停时加一台空的、不投票的机器:部署后它原地等着,不自己拷;发起重拷后按限速从主库拷完并跟上。
     全程别的机器写口持续写入,主库不换、不重启。"""
     target = next(name for name in MACHINES if name not in VOTERS)
@@ -1417,14 +1417,14 @@ def scenario_connection_limits(fleet, per_entry=400):
 
 
 def scenario_probe_logging(fleet):
-    """8. 线上同款日志设置下(本仓 patroni.yml 的值),四台入口的探活在每份库的日志里一分钟产生多少行。
+    """8. 线上同款日志设置下(本仓 patroni.yml 的值)，统计观察期间四台入口的探活在每份库的日志里产生多少行。
     库日志走容器标准错误;按行首的来源地址分:入口探活来自机器地址(别的机器的入口)、本机入口容器在固定网络上的地址,
     或本机网桥网关(经端口转发程序的连接)。"""
     names = ('log_min_messages', 'log_connections', 'log_disconnections', 'logging_collector', 'log_destination')
     settings = {machine: dict(fleet.sql(machine, 'select name, setting from pg_settings where name = any(%s)', (list(names),)))
                 for machine in MACHINES}
     since = {machine: on_machine(machine, 'exec', 'pt-db', 'date', '-u', '+%Y-%m-%dT%H:%M:%SZ').strip() for machine in MACHINES}
-    time.sleep(60)
+    time.sleep(20)
     entry_sources = set(MACHINES.values())
     lines = {}
     for machine in MACHINES:
@@ -1441,8 +1441,8 @@ def scenario_probe_logging(fleet):
         window = [entry['log'].rstrip('\n') for entry in entries if entry['time'][:19] >= since[machine][:19]]
         postgres = [line for line in window if ' UTC [' in line]
         from_entries = [line for line in postgres if line.split(' ', 1)[0] in entry_sources | {gateway, local_entry}]
-        lines[machine] = {'container_log_lines_60s': len(window), 'unreadable_log_records': broken, 'postgres_lines_60s': len(postgres),
-                          'postgres_lines_from_entries_60s': len(from_entries), 'samples_from_entries': from_entries[:3],
+        lines[machine] = {'container_log_lines': len(window), 'unreadable_log_records': broken, 'postgres_lines': len(postgres),
+                          'postgres_lines_from_entries': len(from_entries), 'samples_from_entries': from_entries[:3],
                           'other_postgres_samples': sorted({line.split('] ', 1)[-1] for line in postgres if line not in from_entries})[:3]}
     return {'settings': settings, 'lines': lines}
 

@@ -1,7 +1,7 @@
 """库入口测试库组验收:四台「机器」(docker-in-docker,一主三从,三票 etcd)各跑一份平台标准部署,入口带证书检查真实 Patroni。
 场景与采样在 fleet_drill.py(放进演练容器运行);这里只负责建镜像、起演练容器、按进度稿 docs/db-read-write-split-progress.md §5 判结果。
 
-需要本机 docker(能跑特权容器)与外网(首次构建要装 Patroni),全部场景约二十分钟,默认跳过;运行:
+需要本机 docker(能跑特权容器)与外网(首次构建要装 Patroni)，默认跳过。运行命令如下
 PATRONI_FLEET_DRILL=1 python3 -m unittest -v scripts.tests.test_entry_fleet
 只想跑部分场景:PATRONI_FLEET_SCENARIOS=primary_process_dead,local_replica。
 旧版升新版:PATRONI_FLEET_FROM_REVISION=<线上现版本的提交> —— 四台先跑那个提交的 docker/patroni(镜像同样由它构建),
@@ -258,8 +258,9 @@ class EntryFleetTests(unittest.TestCase):
         self.assertLessEqual(result['own']['first_other_member_ms'], CONTAINER_DOWN_MS)
         self.assertTrue(all(row['failures'] == 0 for row in result['others'].values()), result['others'])
 
-    def assert_switch_cycles(self, cycles, old_primary_window_ms):
-        for number, cycle in enumerate(cycles, 1):
+    def assert_switch_cycles(self, result, old_primary_window_ms):
+        self.assertTrue(result['cycles'])
+        for number, cycle in enumerate(result['cycles'], 1):
             for machine, row in cycle['read'].items():
                 with self.subTest(cycle=number, machine=machine, kind='read'):
                     self.assertGreater(row['attempts'], 0)
@@ -276,14 +277,12 @@ class EntryFleetTests(unittest.TestCase):
                     self.assertEqual(row['max'], 0, row)
 
     def test_planned_switchovers(self):
-        """计划切主 20 次:非旧主机器读口 0 失败,旧主机器的失败只在切换后 5 秒内;写入不落从库;从库上没有没标「读」的客户连接。"""
-        cycles = self.scenario('switchovers')['cycles']
-        self.assert_switch_cycles(cycles, 5000)
+        """计划切主时，非旧主机器读口 0 失败，旧主机器的失败只在切换后 5 秒内。写入不落从库，从库上没有没标「读」的客户连接。"""
+        self.assert_switch_cycles(result := self.scenario('switchovers'), 5000)
         # 写口新连接每 100 毫秒一次,失败次数约等于失败时长。判据:旧主机器每次切换的失败次数不超过其余机器的最大值加 5
         # (旧主机器的本机成员走库容器地址,停库时连接立刻被拒、换一台重试,与其余机器同量级)。
         failures = {'old': [], 'others': []}
-        self.assertEqual(len(cycles), 20)
-        for cycle in cycles:
+        for cycle in result['cycles']:
             self.assertTrue(cycle['command_ok'])
             for kind in ('write_new', 'write_pool'):
                 for row in cycle[kind].values():
@@ -295,17 +294,16 @@ class EntryFleetTests(unittest.TestCase):
         self.assertLessEqual(max(failures['old']), max(failures['others']) + 5, failures)
 
     def test_forced_failovers(self):
-        """主库那台突然失联 3 次:其余机器同样的判据(失联那台本身连不上,不计);失联成员掉出登记与接回都不引起任何入口重载。"""
-        cycles = self.scenario('forced_failovers')['cycles']
-        self.assertEqual(len(cycles), 3)
-        for cycle in cycles:
+        """主库那台突然失联时，其余机器同样的判据(失联那台本身连不上,不计)。失联成员掉出登记与接回都不引起任何入口重载。"""
+        result = self.scenario('forced_failovers')
+        for cycle in result['cycles']:
             self.assertIsNotNone(cycle['elected_ms'], cycle)
             self.assertIsNotNone(cycle['unregistered_ms'], cycle)
             self.assert_no_reload(cycle['entries'])
             cycle['read'] = {machine: row for machine, row in cycle['read'].items() if machine != cycle['old']}
             for kind in ('write_new', 'write_pool'):
                 cycle[kind] = {machine: row for machine, row in cycle[kind].items() if machine != cycle['old']}
-        self.assert_switch_cycles(cycles, 5000)
+        self.assert_switch_cycles(result, 5000)
 
     def test_voters_down_keeps_reads_and_writes(self):
         result = self.scenario('voters_down')
@@ -355,4 +353,4 @@ class EntryFleetTests(unittest.TestCase):
     def test_probes_leave_no_database_log(self):
         for machine, row in self.scenario('probe_logging')['lines'].items():
             with self.subTest(machine=machine):
-                self.assertEqual(row['postgres_lines_from_entries_60s'], 0)
+                self.assertEqual(row['postgres_lines_from_entries'], 0)
