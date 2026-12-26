@@ -163,6 +163,8 @@ def main(environment, clock):
     local_address = address(environment['ENTRY_LOCAL_ADDRESS'], environment['ENTRY_LOCAL_DB_PORT'], environment['ENTRY_LOCAL_API_PORT'])
     positions = None
     context = ssl.create_default_context(cafile='/tls/ca.crt')
+    # Python 3.13 起默认启用严格校验，现有节点证书缺少严格校验要求的签发者密钥标识。
+    context.verify_flags &= ~ssl.VERIFY_X509_STRICT
     context.load_cert_chain('/tls/node.crt', '/tls/node.key')
     saved = {}
     if STATE.exists():
