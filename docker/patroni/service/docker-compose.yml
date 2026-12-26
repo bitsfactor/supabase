@@ -117,6 +117,7 @@ services:
       PT_MAX_PREPARED_TRANSACTIONS: ${PT_MAX_PREPARED_TRANSACTIONS:-0}
       PT_PGSODIUM_ROOT_KEY: ${PT_PGSODIUM_ROOT_KEY:-}
       PT_NOSYNC: ${PT_NOSYNC:-false}
+      PT_NOFAILOVER: ${PT_NOFAILOVER:-false}
   ha:
     build: {context: .., dockerfile: Dockerfile.haproxy}
     image: one-patroni-haproxy:2.8

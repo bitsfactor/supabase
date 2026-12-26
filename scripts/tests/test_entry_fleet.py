@@ -32,7 +32,7 @@ PULLED = ('quay.io/coreos/etcd:v3.5.17', 'docker:29-dind', DATABASE_IMAGE.partit
 SCENARIOS = os.environ.get('PATRONI_FLEET_SCENARIOS', 'probe_logging,primary_process_dead,local_replica,members_change,'
                            'entry_without_local_db,primary_container_down,switchovers,forced_failovers,voters_down,transaction_partition,'
                            'local_rebuild,new_replica_while_paused,connection_limits,lagging_release,rejected_restart,'
-                           'live_release,failed_release,rejected_key,clock_jump,paused_stop,isolated_primary')
+                           'nofailover,live_release,failed_release,rejected_key,clock_jump,paused_stop,isolated_primary')
 PER_MEMBER_LIMIT = 270
 ENTRIES = 4
 # 整台不回应时每次检查连间隔约 2 秒。为避免换管理程序时误摘，入口连续 4 次失败才下线，实测 7 至 8 秒。
@@ -104,6 +104,15 @@ class EntryFleetTests(unittest.TestCase):
         if name not in self.results:
             self.skipTest(f'{name} 未在 PATRONI_FLEET_SCENARIOS 里')
         return self.results[name]
+
+    def test_nofailover(self):
+        result = self.scenario('nofailover')
+        self.assertFalse(result['restarted'])
+        self.assertIs(result['tags']['nofailover'], True)
+        self.assertNotIn(result['new'], (result['old'], result['target']))
+        self.assertGreater(result['checks'], 0)
+        self.assertTrue(result['replica_only'])
+        self.assertNotIn('nofailover', result['restored_tags'])
 
     def test_live_release(self):
         result = self.scenario('live_release')

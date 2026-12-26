@@ -101,6 +101,10 @@ config_schema:
     label: 本机对外地址
     type: text
     required: true
+  - key: PT_NOFAILOVER
+    label: 禁止本机当主库
+    type: boolean
+    default: "false"
   - key: ETCD_NAME
     label: etcd 成员名(仅投票机)
     type: text

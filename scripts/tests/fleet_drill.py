@@ -101,8 +101,12 @@ def load_state():
 
 
 def generate_certificates():
+    # 演练用的 OpenSSL 会自动补上线上节点证书没有的签发者标识。
+    script = (SOURCES['test'] / 'tls/gen-certs.sh').read_text()
+    extensions = 'basicConstraints=CA:FALSE'
+    script = script.replace(extensions, extensions + r'\nauthorityKeyIdentifier=none')
     output = subprocess.run(
-        ['bash', str(SOURCES['test'] / 'tls/gen-certs.sh')], capture_output=True, text=True, check=True, timeout=60,
+        ['bash', '-s'], input=script, capture_output=True, text=True, check=True, timeout=60,
         env={**os.environ, 'MACHINES': ' '.join(f'{name}={address}' for name, address in MACHINES.items())}).stdout
     certificates, machine = {}, None
     for line in output.splitlines():
@@ -182,14 +186,14 @@ def wait_members(expected, timeout_seconds=600):
     deadline = time.time() + timeout_seconds
     members = []
     while time.time() < deadline:
-        for machine in MACHINES:
+        for machine in expected:
             members = patroni_members(machine)
             if members:
                 break
         states = {row['Member']: (row['Role'], row['State']) for row in members}
         leaders = [name for name, (role, state) in states.items() if role == 'Leader' and state == 'running']
-        if len(leaders) == 1 and all(name in states and (name in leaders or states[name][1] == 'streaming')
-                                     for name in expected):
+        if len(leaders) == 1 and leaders[0] in expected and all(
+                name in states and (name in leaders or states[name][1] == 'streaming') for name in expected):
             return members
         time.sleep(1)
     raise RuntimeError(f'members not ready: {members}')
@@ -555,6 +559,36 @@ def versions(machine):
 
 def publish(machine, changes):
     return deploy(machine, {**load_state()['environments'][machine], **changes})
+
+
+def scenario_nofailover(fleet):
+    """禁止一台投票从库接主，停掉原主整机，恢复后再放开竞选。"""
+    leader, replicas = roles()
+    target = next(name for name in replicas if name in VOTERS)
+
+    def tags():
+        member = next(row for row in wait_members(list(MACHINES)) if row['Member'] == target)
+        return member.get('Tags', {})
+
+    started = fleet.sql(target, 'select pg_postmaster_start_time()')
+    monitor = Poller(lambda: fleet.sql(target, 'select pg_is_in_recovery()')[0][0], SAMPLE_INTERVAL_SECONDS)
+    monitor.start()
+    try:
+        publish(target, {'PT_NOFAILOVER': 'true'}).check_returncode()
+        enabled = tags()
+        run('docker', 'stop', machine_name(leader))
+        try:
+            members = wait_members(replicas)
+            elected = next(row['Member'] for row in members if row['Role'] == 'Leader')
+        finally:
+            run('docker', 'start', machine_name(leader))
+            wait_members(list(MACHINES))
+    finally:
+        publish(target, {'PT_NOFAILOVER': 'false'}).check_returncode()
+        samples = monitor.stop()
+    return {'old': leader, 'new': elected, 'target': target, 'tags': enabled, 'restored_tags': tags(),
+            'restarted': fleet.sql(target, 'select pg_postmaster_start_time()') != started,
+            'checks': len(samples), 'replica_only': all(value is True for _, value in samples)}
 
 
 def scenario_lagging_release(fleet):
@@ -1190,6 +1224,8 @@ def scenario_voters_down(fleet):
         pending = on_machine(leader, 'exec', 'pt-ha', 'timeout', '25', 'python3', '-c', """
 import json, ssl, sys, time, urllib.request
 context = ssl.create_default_context(cafile='/tls/ca.crt')
+# 与入口跟随程序一致，允许节点证书省略签发者标识。
+context.verify_flags &= ~ssl.VERIFY_X509_STRICT
 context.load_cert_chain('/tls/node.crt', '/tls/node.key')
 def read(address):
     with urllib.request.urlopen('https://' + address, context=context, timeout=2) as response:
@@ -1802,6 +1838,7 @@ def scenario_upgrade(fleet):
     return result
 
 SCENARIOS = {
+    'nofailover': scenario_nofailover,
     'live_release': scenario_live_release,
     'failed_release': scenario_failed_release,
     'rejected_key': scenario_rejected_key,
