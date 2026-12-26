@@ -22,3 +22,12 @@
 -            logger.warning('Garbage start time value in pid file: %r', self._postmaster_pid.get('start_time'))
 +        if 'postgres' not in self.name():
 +            return False
+--- patroni/dcs/etcd.py
++++ patroni/dcs/etcd.py
+@@ -582,5 +582,2 @@
+-        except (RetryFailedError, etcd.EtcdConnectionFailed) as e:
++        except (RetryFailedError, etcd.EtcdException) as e:
+             raise self._client.ERROR_CLS(e)
+-        except etcd.EtcdException as e:
+-            self._handle_exception(e)
+-            raise ReturnFalseException

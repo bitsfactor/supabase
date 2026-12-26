@@ -9,11 +9,13 @@ up old:四台先按旧清单装旧版(/drill/patroni-old 与 rwdrill-*:old 镜�
 所有对象名带 rwdrill- 前缀,只按精确名字删除;口令与证书现场生成,不碰任何线上密钥。
 """
 import concurrent.futures
+from contextlib import ExitStack
 from datetime import datetime
 import json
 import os
 from pathlib import Path
 import secrets
+import select
 import subprocess
 import sys
 import threading
@@ -779,13 +781,14 @@ def scenario_isolated_primary(fleet):
 
 
 def scenario_primary_process_dead(fleet):
-    """1. 主库那台只杀数据库进程(选主组件不动):本机入口读口能不能 5 秒内判它下线、读连接退到别的从库。"""
+    """只杀主库进程，计到本机读口第一次成功读取，本机恢复和转到从库都算。"""
     leader, _ = roles()
     held = hold(fleet, leader, READ_PORT, 4)
     threads = samplers(fleet)
     time.sleep(3)
     killed = now()
     kill_postmaster(leader)
+    confirmed = now()
     evidence = []
     for _ in range(6):
         time.sleep(1)
@@ -802,9 +805,11 @@ def scenario_primary_process_dead(fleet):
         connection.close()
     restarted = wait_members(list(MACHINES))
     own = records[leader]
+    recovered = next((row for row in own if row['t'] >= confirmed and not row['error']), None)
     return {'leader': leader, 'evidence': evidence,
             'own': {**summarize(own, killed),
-                    'first_other_member_ms': first_after(own, killed, lambda row: row['member'] not in (None, leader))},
+                    'first_read_ms': round((recovered['completed'] - killed) * 1000) if recovered else None,
+                    'first_read_member': recovered and recovered['member']},
             'others': {machine: summarize(rows, killed) for machine, rows in records.items() if machine != leader},
             'held_cut_ms': [round((row.cut_at - killed) * 1000) if row.cut_at else None for row in held],
             'leader_after': next(row['Member'] for row in restarted if row['Role'] == 'Leader')}
@@ -1168,25 +1173,115 @@ def scenario_forced_failovers(fleet, cycles=3):
 
 
 def scenario_voters_down(fleet):
-    """6a. 投票组(三台 etcd)全停 60 秒:读口照常否。"""
+    """主库续期等答复时正常关停最后一票，三票全停 60 秒。"""
+    leader, _ = roles()
+    # 保留主库正在使用的票，避免先断开它的监听连接，整轮都在重读成员表。
+    selected = run('docker', 'exec', machine_name(leader), 'sh', '-c',
+                   'docker logs pt-db 2>&1 | grep "Selected new etcd server" | tail -1')
+    last = next(machine for machine in VOTERS if f'https://{MACHINES[machine]}:2379' in selected)
     threads = samplers(fleet)
     write = samplers(fleet, WRITE_PORT, 'drill-write', write=True)
     time.sleep(3)
     stopped = now()
-    for machine in VOTERS:
-        on_machine(machine, 'stop', 'pt-etcd')
-    time.sleep(60)
-    started = now()
-    for machine in VOTERS:
-        on_machine(machine, 'start', 'pt-etcd')
+    try:
+        for machine in set(VOTERS) - {last}:
+            on_machine(machine, 'stop', 'pt-etcd')
+        # 主库读完本轮集群状态后才续期。最后一票失去多数，已收到续期但还没答复。
+        pending = on_machine(leader, 'exec', 'pt-ha', 'timeout', '25', 'python3', '-c', """
+import json, ssl, sys, time, urllib.request
+context = ssl.create_default_context(cafile='/tls/ca.crt')
+context.load_cert_chain('/tls/node.crt', '/tls/node.key')
+def read(address):
+    with urllib.request.urlopen('https://' + address, context=context, timeout=2) as response:
+        return response.read()
+primary, voter = sys.argv[1:]
+previous = json.loads(read(primary))['dcs_last_seen']
+while json.loads(read(primary))['dcs_last_seen'] == previous:
+    time.sleep(0.1)
+while True:
+    metrics = [line for line in read(voter).decode().splitlines() if 'grpc_method="LeaseKeepAlive"' in line]
+    pending = sum(int(line.split()[-1]) for line in metrics if line.startswith('grpc_server_started_total')) - sum(
+        int(line.split()[-1]) for line in metrics if line.startswith('grpc_server_handled_total'))
+    if pending > 0:
+        print(int(pending))
+        break
+    time.sleep(0.1)
+""", f'{MACHINES[leader]}:8008/patroni', f'{MACHINES[last]}:2379/metrics')
+        on_machine(last, 'stop', 'pt-etcd')
+        all_down = now()
+        time.sleep(60)
+    finally:
+        started = now()
+        for machine in VOTERS:
+            on_machine(machine, 'start', 'pt-etcd')
     time.sleep(15)
     read, written = stop_all(threads), stop_all(write)
     wait_members(list(MACHINES))
-    return {'down_seconds': round(started - stopped),
+    return {'leader': leader, 'last_voter': last, 'pending': int(pending), 'down_seconds': round(started - all_down),
             'read': {machine: summarize([row for row in rows if row['t'] < started], stopped) for machine, rows in read.items()},
             'write': {machine: summarize([row for row in rows if row['t'] < started], stopped) for machine, rows in written.items()},
             'read_after_restart': {machine: summarize([row for row in rows if row['t'] >= started], started)
                                    for machine, rows in read.items()}}
+
+
+def scenario_transaction_partition(fleet):
+    """从库机器的写口到主库双向丢包，分别观察行锁和客户端。"""
+    leader, replicas = roles()
+    machine = replicas[0]
+    results = []
+    for seconds in (9, 60):
+        restored = threading.Event()
+        ids = [row[0] for row in fleet.sql(leader, "insert into drill_writes(machine) values ('idle'), ('busy') returning id")]
+        unlocked = 'select id from drill_writes where id = any(%s) for update skip locked'
+
+        def transact(connection, key, sleep_seconds):
+            try:
+                connection.cursor().execute("update drill_writes set machine = 'committed' where id = %s returning pg_sleep(%s)",
+                                            (key, sleep_seconds))
+                # 不发心跳，空闲连接只收入口主动关闭的通知。
+                while not restored.is_set():
+                    if select.select([connection], [], [], 0.1)[0]:
+                        connection.poll()
+                connection.commit()
+                return 'committed', now()
+            except psycopg2.OperationalError:
+                return 'disconnected', now()
+
+        released = {}
+        with ExitStack() as clients, concurrent.futures.ThreadPoolExecutor(2) as pool:
+            jobs = []
+            try:
+                for key, sleep_seconds in zip(ids, (0, 20)):
+                    connection = fleet.connect(machine, WRITE_PORT, 'drill-transaction')
+                    clients.callback(connection.close)
+                    connection.autocommit = False
+                    jobs.append(pool.submit(transact, connection, key, sleep_seconds))
+                deadline = now() + 5
+                while sorted(fleet.sql(leader, "select state, coalesce(wait_event, '') from pg_stat_activity "
+                                       "where application_name = 'drill-transaction'")) != [('active', 'PgSleep'), ('idle in transaction', 'ClientRead')]:
+                    if now() >= deadline:
+                        raise RuntimeError('transactions not idle and sleeping')
+                    time.sleep(0.05)
+                assert not fleet.sql(leader, unlocked, (ids,))
+                with ExitStack() as rules:
+                    command = ['docker', 'exec', machine_name(machine), 'iptables', '-t', 'mangle']
+                    for chain, direction in [('PREROUTING', '-s'), ('POSTROUTING', '-d')]:
+                        rule = [chain, direction, MACHINES[leader], '-j', 'DROP']
+                        run(*command, '-I', *rule)
+                        rules.callback(run, *command, '-D', *rule)
+                    started = now()
+                    while now() - started < seconds:
+                        for key, in fleet.sql(leader, unlocked, (ids,)):
+                            released.setdefault(key, round((now() - started) * 1000))
+                        time.sleep(0.1)
+            finally:
+                restored.set()
+            outcomes = [job.result() for job in jobs]
+        values = dict(fleet.sql(leader, 'select id, machine from drill_writes where id = any(%s)', (ids,)))
+        results.append({'seconds': seconds, 'transactions': [
+            {'state': state, 'client_ms': round((completed - started) * 1000), 'unlocked_ms': released.get(key), 'value': values[key]}
+            for key, (state, completed) in zip(ids, outcomes)]})
+    return {'leader': leader, 'entry': machine, 'cases': results}
 
 
 def scenario_local_rebuild(fleet):
@@ -1723,6 +1818,7 @@ SCENARIOS = {
     'switchovers': scenario_switchovers,
     'forced_failovers': scenario_forced_failovers,
     'voters_down': scenario_voters_down,
+    'transaction_partition': scenario_transaction_partition,
     'local_rebuild': scenario_local_rebuild,
     'new_replica_while_paused': scenario_new_replica_while_paused,
     'connection_limits': scenario_connection_limits,

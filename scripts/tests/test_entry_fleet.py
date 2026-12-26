@@ -30,7 +30,7 @@ RUNNER_IMAGE = 'rwdrill-runner:test'
 DATABASE_IMAGE = yaml.safe_load((PATRONI / 'service/docker-compose.yml').read_text())['services']['db']['image']
 PULLED = ('quay.io/coreos/etcd:v3.5.17', 'docker:29-dind', DATABASE_IMAGE.partition('@')[0])
 SCENARIOS = os.environ.get('PATRONI_FLEET_SCENARIOS', 'probe_logging,primary_process_dead,local_replica,members_change,'
-                           'entry_without_local_db,primary_container_down,switchovers,forced_failovers,voters_down,'
+                           'entry_without_local_db,primary_container_down,switchovers,forced_failovers,voters_down,transaction_partition,'
                            'local_rebuild,new_replica_while_paused,connection_limits,lagging_release,rejected_restart,'
                            'live_release,failed_release,rejected_key,clock_jump,paused_stop,isolated_primary')
 PER_MEMBER_LIMIT = 270
@@ -202,10 +202,10 @@ class EntryFleetTests(unittest.TestCase):
         self.assertEqual((result['primary_container_stop']['stop_timeout'], result['primary_container_stop']['exit_code']), ('120', '0'),
                          result['primary_container_stop'])
 
-    def test_primary_process_dead_moves_reads_off_the_primary_machine(self):
+    def test_primary_process_dead_restores_local_reads_within_five_seconds(self):
         result = self.scenario('primary_process_dead')
-        self.assertIsNotNone(result['own']['first_other_member_ms'], result['evidence'])
-        self.assertLessEqual(result['own']['first_other_member_ms'], 5000)
+        self.assertIsNotNone(result['own']['first_read_ms'], result['evidence'])
+        self.assertLessEqual(result['own']['first_read_ms'], 5000)
         self.assertTrue(all(row['failures'] == 0 for row in result['others'].values()), result['others'])
 
     def test_local_replica_unfit_then_back(self):
@@ -307,10 +307,23 @@ class EntryFleetTests(unittest.TestCase):
                 cycle[kind] = {machine: row for machine, row in cycle[kind].items() if machine != cycle['old']}
         self.assert_switch_cycles(cycles, 5000)
 
-    def test_voters_down_keeps_reads(self):
-        for machine, row in self.scenario('voters_down')['read'].items():
-            with self.subTest(machine=machine):
-                self.assertEqual(row['failures'], 0, row)
+    def test_voters_down_keeps_reads_and_writes(self):
+        result = self.scenario('voters_down')
+        for port in ('read', 'write'):
+            for machine, row in result[port].items():
+                with self.subTest(machine=machine, port=port):
+                    self.assertGreater(row['attempts'], 0, row)
+                    self.assertEqual(row['failures'], 0, row)
+
+    def test_transaction_partition(self):
+        short, long = self.scenario('transaction_partition')['cases']
+        for row in short['transactions']:
+            self.assertEqual((row['state'], row['value'], row['unlocked_ms']), ('committed', 'committed', None), row)
+        for row in long['transactions']:
+            self.assertEqual(row['state'], 'disconnected', row)
+            self.assertNotEqual(row['value'], 'committed', row)
+            self.assertIsNotNone(row['unlocked_ms'], row)
+            self.assertLessEqual(max(row['unlocked_ms'], row['client_ms']), 60000, row)
 
     def test_local_rebuild_moves_reads(self):
         result = self.scenario('local_rebuild')
