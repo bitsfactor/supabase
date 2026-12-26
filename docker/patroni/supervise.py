@@ -51,18 +51,21 @@ def reap(process):
             process = None
 
 
-def stop_database(process, pid_file):
+def database_running():
+    return subprocess.run(['gosu', 'postgres', 'pg_ctl', 'status'], stdout=subprocess.DEVNULL).returncode == 0
+
+
+def stop_database(process):
     if process and process.poll() is None:
         process.terminate()
         while reap(process):
             time.sleep(0.1)
-    if pid_file.exists():
+    if database_running():
         subprocess.run(['gosu', 'postgres', 'pg_ctl', '-m', 'fast', '-w', '-t', '115', 'stop'], check=True)
 
 
 def supervise(stopping, clock):
     data = Path(os.environ['PGDATA'])
-    pid_file = data / 'postmaster.pid'
     data.mkdir(exist_ok=True, parents=True)
     shutil.chown(data, 'postgres', 'postgres')
     data.chmod(0o700)
@@ -110,7 +113,7 @@ def supervise(stopping, clock):
             process = subprocess.Popen(['gosu', 'postgres', './entrypoint.sh'], cwd=version)
 
         if accepted != version:
-            failure = probe(os.environ['PT_REST_LISTEN_PORT'], 'health' if pid_file.exists() else 'liveness')
+            failure = probe(os.environ['PT_REST_LISTEN_PORT'], 'health' if database_running() else 'liveness')
             if failure is None and process.poll() is None:
                 select_version(ACCEPTED, version.name)
                 print(f'manager {process.pid} ready on {version.name}')
@@ -119,7 +122,7 @@ def supervise(stopping, clock):
                 print(f'{version.name} failed takeover ({failure}), rollback to {accepted.name}')
                 continue
         stopping.wait(1)
-    stop_database(process, pid_file)
+    stop_database(process)
 
 
 if __name__ == '__main__':

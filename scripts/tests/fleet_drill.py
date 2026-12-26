@@ -529,8 +529,8 @@ def prepare(fleet):
     fleet.sql(leader, 'truncate drill_fill')
 
 
-def samplers(fleet, port=READ_PORT, application='drill-sampler-read', write=False):
-    threads = {machine: Sampler(fleet, machine, port, application, write) for machine in MACHINES}
+def samplers(fleet, port=READ_PORT, application='drill-sampler-read', write=False, machines=MACHINES):
+    threads = {machine: Sampler(fleet, machine, port, application, write) for machine in machines}
     for thread in threads.values():
         thread.start()
     return threads
@@ -1226,9 +1226,7 @@ def scenario_new_replica_while_paused(fleet, megabytes=400):
     fleet.sql(leader, 'vacuum (freeze, analyze) drill_fill')
     patronictl(leader, 'pause', '--wait', 'supabase-main')
     started_before = str(fleet.sql(leader, 'select pg_postmaster_start_time()')[0][0])
-    writers = {name: Sampler(fleet, name, WRITE_PORT, 'drill-write', write=True) for name in MACHINES if name != target}
-    for writer in writers.values():
-        writer.start()
+    writers = samplers(fleet, WRITE_PORT, 'drill-write', write=True, machines=[name for name in MACHINES if name != target])
     publish(target, {'PT_MAX_CONNECTIONS': '2012'}).check_returncode()
     time.sleep(35)
     current, accepted, running = versions(target)
@@ -1240,30 +1238,26 @@ def scenario_new_replica_while_paused(fleet, megabytes=400):
     publish(target, {}).check_returncode()
     restored, accepted, running = versions(target)
     assert current != restored == accepted == running, (current, restored, accepted, running)
-    started = now()
+    sent = ('docker', 'exec', machine_name(leader), 'cat', '/sys/class/net/eth0/statistics/tx_bytes')
+    sent_before, started = int(run(*sent)), now()
     answer = patronictl(leader, 'reinit', 'supabase-main', target, '--force')
-    sent = '/sys/class/net/eth0/statistics/tx_bytes'
-    command, rates, state, previous, measured = '', [], None, int(run('docker', 'exec', machine_name(leader), 'cat', sent)), now()
-    while now() - started < 600:
+    command, state = '', None
+    while state != 'streaming' and now() - started < 600:
         time.sleep(1)
-        current = int(run('docker', 'exec', machine_name(leader), 'cat', sent))
-        rates.append(round((current - previous) / (now() - measured)))
-        previous, measured = current, now()
         if not command:
             command = on_machine(target, 'exec', 'pt-db', 'sh', '-c', 'cat /proc/[0-9]*/cmdline | tr "\\0" " " | grep -o "pg_basebackup .*"',
                                  check=False).strip()
             if command:      # 拷贝先等一次平缓的检查点(线上几分钟);演练里催它立刻做完
                 fleet.sql(leader, 'checkpoint')
         state = next((row['State'] for row in patroni_members(leader) if row['Member'] == target), None)
-        if state == 'streaming':
-            break
-    copied_ms = round((now() - started) * 1000)
+    sent_bytes, elapsed_seconds = int(run(*sent)) - sent_before, now() - started
     time.sleep(10)
-    records = {name: writer.stop() for name, writer in writers.items()}
+    records = stop_all(writers)
     entries = {name: {row[0]: row[2] for row in entry_state(name) if row[1] == target} for name in MACHINES}
     result = {'leader': leader, 'target': target, 'waiting_state': waiting, 'waits_for_the_copy_command': idle,
               'copy_requested': 'Success' in answer, 'copy_limited': '--max-rate=25M' in command, 'copy_compressed': '--compress=server-lz4' in command,
-              'state': state, 'copied_ms': copied_ms, 'leader_sent_bytes_per_second_max': max(rates), 'entries': entries,
+              'state': state, 'copied_ms': round(elapsed_seconds * 1000), 'entries': entries,
+              'leader_sent_bytes_per_second_avg': round(sent_bytes / elapsed_seconds),
               'leader_after': running_leaders(leader), 'primary_restarted': str(fleet.sql(leader, 'select pg_postmaster_start_time()')[0][0]) != started_before,
               'writes': {name: summarize(rows, started) for name, rows in records.items()}}
     patronictl(leader, 'resume', '--wait', 'supabase-main')

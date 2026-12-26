@@ -179,6 +179,15 @@ class PatroniTests(unittest.TestCase):
         self.assertTrue(before.startswith(b'db '))
         self.assertEqual(before, after)
 
+        supervisor = load_module('supervise', PATRONI / 'supervise.py')
+        for status, filename in [(3, 'postmaster.pid'), (4, 'partial-copy')]:
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as data, patch.dict(os.environ, PGDATA=data), \
+                    patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], status)) as command:
+                (Path(data) / filename).write_text('999999\n')
+                self.assertFalse(supervisor.database_running())
+                supervisor.stop_database(None)
+                self.assertEqual([call.args[0] for call in command.call_args_list], [['gosu', 'postgres', 'pg_ctl', 'status']] * 2)
+
     def test_pre_switch_checks_only_a_database_that_would_be_recreated(self):
         for plan, role, allowed in [('Running', 'unknown', True), ('Recreate', 'in production', False),
                                     ('Recreate', 'in archive recovery', True), ('Recreate', 'stopped', True),

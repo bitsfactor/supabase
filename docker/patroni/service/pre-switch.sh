@@ -14,10 +14,10 @@ set -euo pipefail
 
   # 管理程序可能正在重启，登记也可能过期。只读本机进程与控制文件。
   role=$(docker exec -u postgres "$running" sh -ec '
-    pg_ctl status >/dev/null || {
-      [ "$?" -eq 3 ] && { echo stopped; exit 0; }
-      exit 1
-    }
+    pg_ctl status >/dev/null || case $? in
+      3|4) echo stopped; exit 0 ;;
+      *) exit 1 ;;
+    esac
     control=$(LC_ALL=C pg_controldata)
     printf "%s\n" "$control" | sed -n "s/^Database cluster state: *//p"
   ') || role=unknown
